@@ -202,6 +202,33 @@ class Pictures(unittest.TestCase):
         self.assertEqual(K.parse_info("junk\narch=qwen4 layers=40 images=1 mtp=1\n"), {"arch": "qwen4", "layers": "40", "images": "1", "mtp": "1"})
         self.assertEqual(K.parse_info("nothing here"), {})
 
+    def test_custom_qwen4_gguf_with_base_model_keeps_vision_and_adds_mtp_spec(self):
+        sidecar = {"exe": "C:/engine/strata-vision.exe", "mmproj": "C:/m/mmproj-BF16.gguf", "model": "C:/m/trunk40-custom.gguf", "gpu": True, "max_tokens": 512}
+        with tempfile.TemporaryDirectory() as td:
+            mtp = Path(td) / "rt"
+            mtp.mkdir()
+            mm = Path(td) / "mmproj-BF16.gguf"
+            mm.write_bytes(b"x")
+            sidecar = {**sidecar, "mmproj": str(mm)}
+            custom = {
+                **GGUF,
+                "model_name": "qwen4-35b-a3b-custom-sc117-abliterated-ud-q8_k_xl",
+                "custom": True,
+                "base_family": "qwen4-35b-a3b",
+                "base_model": "UD-Q8_K_XL",
+                "vision": sidecar,
+                F.MTP_CONFIG_KEY: str(mtp),
+                F.MTP_MODE_KEY: "auto",
+                F.MTP_SPEC_CONFIG_KEY: 3,
+            }
+            with with_info({"arch": "qwen4", "images": "1", "mtp": "1"}):
+                args = server.engine_args(custom, EXE, announce=False)
+        self.assertIn("--vision", args)
+        self.assertEqual(args[args.index(F.ENGINE_FILE_FLAGS["mtp"]) + 1], str(mtp))
+        self.assertEqual(args[args.index("--spec") + 1], "3")
+        self.assertEqual(args[args.index("--spec-min-p") + 1], "0.5")
+        self.assertEqual(args.count("--spec"), 1)
+
 
 class Effort(unittest.TestCase):
     def test_the_level_becomes_the_requests_default(self):

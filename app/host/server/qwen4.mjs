@@ -88,9 +88,16 @@ export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => (['c
 export function qwen4BuildOfConfig(config) {
   const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl)$/i.exec(String(config?.model_name ?? ''));
   if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
+  if (config?.custom === true && (!config?.base_family || String(config.base_family).toLowerCase() === QWEN4_FAMILY) && config?.base_model) {
+    const base = String(config.base_model);
+    const tier = { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[base.toLowerCase()];
+    if (tier) return tier;
+    const gguf = qwen4GgufBuildOf(base);
+    if (gguf) return gguf;
+  }
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  const trunk = /(?:trunk40-|Qwen4-35B-A3B-|[-_])(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL)(?=[._-]|$)/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
   return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */

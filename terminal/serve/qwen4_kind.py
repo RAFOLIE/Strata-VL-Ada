@@ -130,13 +130,29 @@ def split_config(cfg: dict) -> dict:
     return inner
 
 
+def _build_of(cfg: dict, args: list | None = None) -> str | None:
+    """Resolve Qwen4 build from official model_name, or for custom builds from base_model / GGUF path."""
+    from strata_control import qwen4_family
+    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    if build is not None:
+        return build
+    if cfg.get("custom") is True and (not cfg.get("base_family") or str(cfg.get("base_family")).lower() == qwen4_family.FAMILY):
+        base = str(cfg.get("base_model") or "").strip().lower()
+        for candidate in qwen4_family.ALL_BUILDS:
+            if candidate.lower() == base:
+                return candidate
+        if args:
+            return qwen4_family.build_of_gguf_file(_model_of(args))
+    return None
+
+
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = _build_of(cfg, args)
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
@@ -184,7 +200,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            gguf = qwen4_family.is_gguf_build(build)
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
@@ -354,7 +370,7 @@ def loop_direct_default(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend"))
+    return bool(loop) and qwen4_family.loop_ready(_build_of(cfg, cfg.get("args")), cfg.get("backend"))
 
 
 REFUSED = {"logprobs": "logprobs: not supported by the Qwen4-35B-A3B engine yet", "logit_bias": "logit_bias: not supported by the Qwen4-35B-A3B engine yet"}
@@ -375,7 +391,7 @@ def engine_serves(cfg: dict, exe: str | None = None) -> bool:
     """THE readiness probe of the engine's server mode (`--serve`).  The GGUF build runs on the qwen4exp engine, which serves: True.  A .strata build runs on the standalone strata-q4-lite engine, which
     has no `--serve` yet: False, unless the table says it has (qwen4_family.STRATA_BUILD_FLAG_READY["serve"]) or the engine's own `--info` line says `serve=1`.  Never raises."""
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name((cfg or {}).get("model_name"))
+    build = _build_of(cfg or {}, (cfg or {}).get("args"))
     if build is None:                                       # an unknown model (a custom file): the generic start decides
         return True
     if qwen4_family.is_gguf_build(build) or not qwen4_family.uses_standalone_host(build, (cfg or {}).get("backend")):         # the GGUF build and every Mac build run on `strata`, which serves

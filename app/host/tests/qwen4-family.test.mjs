@@ -15,7 +15,7 @@ import {
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
-import { runtimeVision, markPictures } from '../server/native-vision.mjs';
+import { runtimeVision, markPictures, qwen4ReadsWithASection } from '../server/native-vision.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 import { looksLikeStrataModelId, sameModelName } from '../server/model-ids.mjs';
 import { QWEN4_LOCAL_EFFORTS, LOCAL_EFFORTS, LING32_LOCAL_EFFORTS, effortOf } from '../server/agent/profile.mjs';
@@ -744,4 +744,24 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
     assert.ok(typeof c.q437 === 'string' && c.q437.length > 10, `${l} q437`);
   }
   assert.equal(JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8')).q437, note);
+});
+
+test('custom Qwen4 GGUF configs resolve base_model for MTP, Vision sidecar, and Loop readiness', () => {
+  const sidecar = { exe: 'C:/engine/strata-vision.exe', mmproj: '/m/mmproj-BF16.gguf', model: '/m/trunk40-custom-UD-Q8_K_XL.gguf', gpu: true, max_tokens: 512 };
+  const customCfg = {
+    exe: 'C:/engine/strata.exe',
+    arch: QWEN4_ARCH,
+    model_name: 'qwen4-35b-a3b-custom-sc117-abliterated-ud-q8_k_xl',
+    custom: true,
+    base_family: 'qwen4-35b-a3b',
+    base_model: 'UD-Q8_K_XL',
+    args: ['--native', '/m/trunk40-custom-UD-Q8_K_XL.gguf', '--vision', '--max-context', '1048576'],
+    vision: sidecar,
+  };
+  assert.equal(qwen4BuildOfConfig(customCfg), 'UD-Q8_K_XL');
+  assert.equal(qwen4MtpReadyFor(customCfg), true);
+  assert.equal(qwen4VisionReadyFor(customCfg), true);
+  assert.equal(qwen4ReadsWithASection(customCfg), true);
+  assert.equal(qwen4LoopReadyFor(customCfg), true);
+  assert.deepEqual(runtimeVision(customCfg, 'yes'), sidecar);
 });

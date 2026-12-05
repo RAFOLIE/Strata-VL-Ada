@@ -164,7 +164,10 @@ def _missing_parts(report: dict) -> list[dict]:
 
 
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else "--max-context")        # each engine spells its context its own way
+    context = (_arg(cfg["args"], "--context") if cfg.get("arch") == "hy4-flash"
+               else (_arg(cfg["args"], "--max-context") or _arg(cfg["args"], "--max-ctx") or _arg(cfg["args"], "--ctx")) if cfg.get("arch") == "qwen4exp_q4_lite"
+               else _arg(cfg["args"], "--ctx") if cfg.get("arch") == "ling32"
+               else _arg(cfg["args"], "--max-context"))        # each engine spells its context its own way
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")

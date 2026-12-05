@@ -162,9 +162,31 @@ test('the display name starts from the check, else the file name, and is cleaned
   assert.equal(customTarget('/m/x.strata', '/m', true), '/m/x.strata');
   assert.equal(customTarget('/m', '/m', true), '/m');
   assert.equal(customTarget('/m/x.gguf', '/m', false), '/m');
-  assert.deepEqual([customGroupOf('qwen'), customGroupOf('unsloth'), customGroupOf('qwen36'), customGroupOf('hy4-flash'), customGroupOf('inkling-2-mini'), customGroupOf('ornith'), customGroupOf('x')], ['qwen3.8', 'qwen3.8', 'qwen3.6', 'hy4-flash', 'inkling-2-mini', 'qwen3.6', undefined]);
+  assert.deepEqual([customGroupOf('qwen'), customGroupOf('unsloth'), customGroupOf('qwen36'), customGroupOf('hy4-flash'), customGroupOf('inkling-2-mini'), customGroupOf('ornith'), customGroupOf('qwen4-35b-a3b'), customGroupOf('x')], ['qwen3.8', 'qwen3.8', 'qwen3.6', 'hy4-flash', 'inkling-2-mini', 'qwen3.6', 'qwen4-35b-a3b', undefined]);
   assert.deepEqual(CUSTOM_FILE_TYPES['hy4-flash'], ['strata']);
   assert.deepEqual(CUSTOM_FILE_TYPES['inkling-2-mini'], ['strata', 'gguf']);
+  assert.deepEqual(CUSTOM_FILE_TYPES['qwen4-35b-a3b'], ['gguf', 'strata']);
+});
+
+test('custom Qwen4 GGUF builds join the qwen4-35b-a3b group instead of qwen3.6 and preserve qwen4 metadata and images', async () => {
+  const { nativeCatalogModels } = await bundle('./src/lib/native-catalog');
+  const qwen4Meta = { backend: 'cuda', contexts: [8192, 1048576], kv: 'int8', kv_choices: ['int8', 'fp16'] };
+  const qwen4Family = { family: 'qwen4-35b-a3b', title: 'Qwen Qwen4-35B-A3B', about: '', experimental: false, images: true,
+    sizes: [size('qwen4-35b-a3b-ud-q8_k_xl', 'UD-Q8_K_XL', 58, { format: 'gguf', qwen4: qwen4Meta })] };
+  const groups = nativeCatalogModels([...families(), qwen4Family], [
+    row('qwen4-35b-a3b-custom-abliterated', 'qwen4-35b-a3b', 'UD-Q8_K_XL', { display_name: 'Abliterated UD-Q8_K_XL', custom_bytes: 62290657568 }),
+  ]);
+  const qwen4Group = groups.find(g => g.family === 'qwen4-35b-a3b');
+  const qwen36Group = groups.find(g => g.family === 'qwen3.6');
+  assert.ok(qwen4Group);
+  assert.deepEqual(qwen36Group.sizes.map(s => s.id), ['qwen36-ud-iq4_xs']);
+  const added = qwen4Group.sizes.find(s => s.id === 'qwen4-35b-a3b-custom-abliterated');
+  assert.ok(added);
+  assert.equal(added.custom, true);
+  assert.equal(added.model, 'UD-Q8_K_XL');
+  assert.equal(added.displayName, 'Abliterated UD-Q8_K_XL');
+  assert.equal(added.images, true);
+  assert.deepEqual(added.qwen4, { ...qwen4Meta, recommended: false });
 });
 
 test('the chat picker names a custom build by its display name', async () => {
