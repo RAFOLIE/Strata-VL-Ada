@@ -90,7 +90,7 @@ test('runCli passes the arguments untouched (no shell) and reads JSON', async ()
 
 // ---------------------------------------------------------------------------------- native-control in packaged mode
 
-function packagedFixture({ engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null } = {}) {
+function packagedFixture({ engineUsable = true, updater = null, repair = false, ids = ['iq2_xs', 'iq3_s'], customModels = {}, controlVersion = '0.1.45', extraSizes = [], cliStartWait = 'old', installPoll = null, rpcHook = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-packaged-test-'));
   const install = join(root, 'install'), data = join(root, 'data');
   mkdirSync(install, { recursive: true });
@@ -125,7 +125,7 @@ function packagedFixture({ engineUsable = true, updater = null, repair = false, 
   let statusAnswer = { state: 'ready' }, metricsDown = false, healthDown = false;
   const control = {
     control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python.exe') }, version: controlVersion,
-    async installedModels(options) { calls.push(['installedModels', options?.installDir ?? null]); return { install_dir: install, models: configs.map(c => ({ id: c.id, name: `Qwen ${c.id}`, source_config: c.path, component_status: 'present', context_tokens: 32768, backend: 'cuda', ...(/^deepseek/.test(c.id) ? { component_status: 'retired', retired: 'deepseek', name: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw', retired_line: 'DeepSeek - no longer supported.', refusal: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started. Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder to free the space.' } : {}) })) }; },
+    async installedModels(options) { calls.push(['installedModels', options?.installDir ?? null]); return { install_dir: install, models: configs.map(c => ({ id: c.id, name: `Qwen ${c.id}`, source_config: c.path, component_status: 'present', context_tokens: 32768, backend: 'cuda', ...(customModels[c.id] ?? {}), ...(/^deepseek/.test(c.id) ? { component_status: 'retired', retired: 'deepseek', name: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw', retired_line: 'DeepSeek - no longer supported.', refusal: 'DeepSeek-V4.1-Flash ISTA-DAS 2.00 bpw is a DeepSeek model. This version of Strata no longer runs DeepSeek models, so it was not started. Choose a Qwen model to run instead. If you no longer need the DeepSeek files, you can delete that folder to free the space.' } : {}) })) }; },
     async engine() {
       calls.push(['engine']);
       return engineUsable
@@ -900,5 +900,40 @@ test('packaged: installing Hy4-Flash skips the Qwen strata-engine update step so
       assert.equal(job.state, 'done', `engineUsable=${engineUsable}: ${job.error}`);
       assert.equal(f.calls.some(c => c[0] === 'updateCheck' || c[0] === 'update'), false, `engineUsable=${engineUsable}: updateCheck/update must not be called`);
     } finally { await f.native.close(); f.cleanup(); }
+  }
+});
+
+test('packaged: controlTool strata_status forwards custom build metadata so custom versions appear in the UI', async () => {
+  const customId = 'qwen4-35b-a3b-custom-sc117';
+  const f = packagedFixture({
+    ids: [customId],
+    customModels: {
+      [customId]: {
+        name: 'UD-Q8_K_XL (SC117 Abliterated)',
+        custom: true,
+        display_name: 'UD-Q8_K_XL (SC117 Abliterated)',
+        base_family: 'qwen4-35b-a3b',
+        base_model: 'UD-Q8_K_XL',
+        custom_bytes: 62290657568,
+        display_family: 'Qwen4-35B-A3B',
+        badge: 'Custom',
+      },
+    },
+  });
+  try {
+    await f.native.refresh(true);
+    const row = f.native.state().installed?.models?.find(m => m.model === customId);
+    assert.ok(row, 'custom model row is present in state.installed.models');
+    assert.equal(row.custom, true);
+    assert.equal(row.display_name, 'UD-Q8_K_XL (SC117 Abliterated)');
+    assert.equal(row.base_family, 'qwen4-35b-a3b');
+    assert.equal(row.base_model, 'UD-Q8_K_XL');
+    assert.equal(row.custom_bytes, 62290657568);
+    assert.equal(row.diskBytes, 62290657568);
+    assert.equal(row.display_family, 'Qwen4-35B-A3B');
+    assert.equal(row.badge, 'Custom');
+  } finally {
+    await f.native.close();
+    f.cleanup();
   }
 });
