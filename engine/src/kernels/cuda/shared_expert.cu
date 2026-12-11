@@ -713,6 +713,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         x_q8_1 = nw.q8_1;
     }
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    bool sh_tail_fused = false;
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     bool w64_tc_gate_done = false;
     const bool want_w64_gate = !gate_deferred && native_bf16 && batch && n_tok > 1;
@@ -756,6 +757,24 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
 #endif
     const int n = (int) (n_ff * n_tok);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    static const bool sh_tail_fuse_env = [] {
+        const char* v = std::getenv("STRATA_SH_TAIL_FUSE");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    if (sh_tail_fuse_env && !gate_deferred && native_bf16 && batch && n_tok >= 2 && n_tok <= 8 &&
+        n_ff == 512 && n_embd == 2048 && nw.down_type == 8 && nw.q8_1_il == nullptr &&
+        fused_swiglu_q81_enabled() &&
+#ifdef STRATA_WITH_LOOP
+        !has_down_lora &&
+#endif
+        native_q8_0_mmvq_512_scaled_supported(nw.down_data, (int) n_ff, (int) n_embd, n_tok)) {
+        native_swiglu_quantize_q8_1_and_gate(gate, up, nw.q8_1, (int) n_ff, x, gate_inp_bf16, g, (int) n_embd, n_tok, stream);
+        native_q8_0_mmvq_512_scaled(nw.down_data, nw.q8_1, g, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        sh_tail_fused = true;
+    }
+#endif
+    if (!sh_tail_fused) {
 #ifdef STRATA_WITH_LOOP
     if (fused_swiglu_q81_enabled() && !has_down_lora) {
 #else
@@ -772,6 +791,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     } else {
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     }
+    }
 #ifdef STRATA_WITH_LOOP
     if (has_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
@@ -780,7 +800,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     }
 #endif
-    if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
+    if (gate_deferred || sh_tail_fused) {   // gate_deferred: scaled in combine; sh_tail_fused: scaled inline in down
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;

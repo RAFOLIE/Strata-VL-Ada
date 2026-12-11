@@ -6976,6 +6976,15 @@ bool sm89_expert4r_on() {
     return per_dev[dev] == 2;
 }
 
+static bool sm89_expert_t8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SM89_EXPERT_T8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+
+template <int MAX_NT>
 __global__ void __launch_bounds__(512) sm89_gu_fused_q8_4r_kernel(const unsigned long long* grp_ptr_,
                                                                   const int32_t* grp_start_,
                                                                   const int32_t* n_groups_,
@@ -6993,7 +7002,7 @@ __global__ void __launch_bounds__(512) sm89_gu_fused_q8_4r_kernel(const unsigned
     const int32_t* STRATA_PDL_RESTRICT ent_tok = ent_tok_;
     const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
     block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
-    __shared__ float res[LDS_NT][64];
+    __shared__ float res[MAX_NT][64];
     extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -7008,8 +7017,8 @@ __global__ void __launch_bounds__(512) sm89_gu_fused_q8_4r_kernel(const unsigned
     const uint8_t* wu0 = blob + L.up_off + (size_t) (r0 + warp) * L.gu_row;
     const uint8_t* wu1 = blob + L.up_off + (size_t) (r0 + warp + 16) * L.gu_row;
     const int iqs = 2 * (lane & 3);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += MAX_NT) {
+        const int cn = min(MAX_NT, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * 64);
@@ -7021,19 +7030,37 @@ __global__ void __launch_bounds__(512) sm89_gu_fused_q8_4r_kernel(const unsigned
             float sg0[NTC], sg1[NTC], su0[NTC], su1[NTC];
 #pragma unroll
             for (int j = 0; j < NTC; ++j) { sg0[j] = 0.0f; sg1[j] = 0.0f; su0[j] = 0.0f; su1[j] = 0.0f; }
+            if constexpr (NTC <= 4) {
 #pragma unroll 2
-            for (int kbx = lane >> 2; kbx < 64; kbx += 8) {
-                const auto rwg0 = S27<8>::load(wg0, kbx, iqs);
-                const auto rwg1 = S27<8>::load(wg1, kbx, iqs);
-                const auto rwu0 = S27<8>::load(wu0, kbx, iqs);
-                const auto rwu1 = S27<8>::load(wu1, kbx, iqs);
+                for (int kbx = lane >> 2; kbx < 64; kbx += 8) {
+                    const auto rwg0 = S27<8>::load(wg0, kbx, iqs);
+                    const auto rwg1 = S27<8>::load(wg1, kbx, iqs);
+                    const auto rwu0 = S27<8>::load(wu0, kbx, iqs);
+                    const auto rwu1 = S27<8>::load(wu1, kbx, iqs);
 #pragma unroll
-                for (int j = 0; j < NTC; ++j) {
-                    const block_q8_1* xk = sx + j * 64 + kbx;
-                    sg0[j] += S27<8>::apply(rwg0, xk, iqs);
-                    sg1[j] += S27<8>::apply(rwg1, xk, iqs);
-                    su0[j] += S27<8>::apply(rwu0, xk, iqs);
-                    su1[j] += S27<8>::apply(rwu1, xk, iqs);
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sx + j * 64 + kbx;
+                        sg0[j] += S27<8>::apply(rwg0, xk, iqs);
+                        sg1[j] += S27<8>::apply(rwg1, xk, iqs);
+                        su0[j] += S27<8>::apply(rwu0, xk, iqs);
+                        su1[j] += S27<8>::apply(rwu1, xk, iqs);
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (int kbx = lane >> 2; kbx < 64; kbx += 8) {
+                    const auto rwg0 = S27<8>::load(wg0, kbx, iqs);
+                    const auto rwg1 = S27<8>::load(wg1, kbx, iqs);
+                    const auto rwu0 = S27<8>::load(wu0, kbx, iqs);
+                    const auto rwu1 = S27<8>::load(wu1, kbx, iqs);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sx + j * 64 + kbx;
+                        sg0[j] += S27<8>::apply(rwg0, xk, iqs);
+                        sg1[j] += S27<8>::apply(rwg1, xk, iqs);
+                        su0[j] += S27<8>::apply(rwu0, xk, iqs);
+                        su1[j] += S27<8>::apply(rwu1, xk, iqs);
+                    }
                 }
             }
 #pragma unroll
@@ -7048,11 +7075,24 @@ __global__ void __launch_bounds__(512) sm89_gu_fused_q8_4r_kernel(const unsigned
                 }
             }
         };
-        switch (cn) {
-            case 1: run4(std::integral_constant<int, 1>{}); break;
-            case 2: run4(std::integral_constant<int, 2>{}); break;
-            case 3: run4(std::integral_constant<int, 3>{}); break;
-            default: run4(std::integral_constant<int, 4>{}); break;
+        if constexpr (MAX_NT == 4) {
+            switch (cn) {
+                case 1: run4(std::integral_constant<int, 1>{}); break;
+                case 2: run4(std::integral_constant<int, 2>{}); break;
+                case 3: run4(std::integral_constant<int, 3>{}); break;
+                default: run4(std::integral_constant<int, 4>{}); break;
+            }
+        } else {
+            switch (cn) {
+                case 1: run4(std::integral_constant<int, 1>{}); break;
+                case 2: run4(std::integral_constant<int, 2>{}); break;
+                case 3: run4(std::integral_constant<int, 3>{}); break;
+                case 4: run4(std::integral_constant<int, 4>{}); break;
+                case 5: run4(std::integral_constant<int, 5>{}); break;
+                case 6: run4(std::integral_constant<int, 6>{}); break;
+                case 7: run4(std::integral_constant<int, 7>{}); break;
+                default: run4(std::integral_constant<int, 8>{}); break;
+            }
         }
         __syncthreads();
         if (warp < cn) {
@@ -7074,6 +7114,7 @@ __global__ void __launch_bounds__(512) sm89_gu_fused_q8_4r_kernel(const unsigned
 #endif
 }
 
+template <int MAX_NT>
 __global__ void __launch_bounds__(256) sm89_down_lds_q8_4r_kernel(const unsigned long long* grp_ptr_,
                                                                   const int32_t* grp_start_,
                                                                   const int32_t* n_groups_,
@@ -7106,8 +7147,8 @@ __global__ void __launch_bounds__(256) sm89_down_lds_q8_4r_kernel(const unsigned
     const uint8_t* w2 = blob + L.down_off + (size_t) r2 * L.d_row;
     const uint8_t* w3 = blob + L.down_off + (size_t) r3 * L.d_row;
     const int iqs = 2 * (lane & 3);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += MAX_NT) {
+        const int cn = min(MAX_NT, e1 - c0);
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * 16);
@@ -7119,19 +7160,37 @@ __global__ void __launch_bounds__(256) sm89_down_lds_q8_4r_kernel(const unsigned
             float s0[NTC], s1[NTC], s2[NTC], s3[NTC];
 #pragma unroll
             for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; s2[j] = 0.0f; s3[j] = 0.0f; }
+            if constexpr (NTC <= 4) {
 #pragma unroll 2
-            for (int kbx = lane >> 2; kbx < 16; kbx += 8) {
-                const auto rw0 = S27<8>::load(w0, kbx, iqs);
-                const auto rw1 = S27<8>::load(w1, kbx, iqs);
-                const auto rw2 = S27<8>::load(w2, kbx, iqs);
-                const auto rw3 = S27<8>::load(w3, kbx, iqs);
+                for (int kbx = lane >> 2; kbx < 16; kbx += 8) {
+                    const auto rw0 = S27<8>::load(w0, kbx, iqs);
+                    const auto rw1 = S27<8>::load(w1, kbx, iqs);
+                    const auto rw2 = S27<8>::load(w2, kbx, iqs);
+                    const auto rw3 = S27<8>::load(w3, kbx, iqs);
 #pragma unroll
-                for (int j = 0; j < NTC; ++j) {
-                    const block_q8_1* xk = sh + j * 16 + kbx;
-                    s0[j] += S27<8>::apply(rw0, xk, iqs);
-                    s1[j] += S27<8>::apply(rw1, xk, iqs);
-                    s2[j] += S27<8>::apply(rw2, xk, iqs);
-                    s3[j] += S27<8>::apply(rw3, xk, iqs);
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sh + j * 16 + kbx;
+                        s0[j] += S27<8>::apply(rw0, xk, iqs);
+                        s1[j] += S27<8>::apply(rw1, xk, iqs);
+                        s2[j] += S27<8>::apply(rw2, xk, iqs);
+                        s3[j] += S27<8>::apply(rw3, xk, iqs);
+                    }
+                }
+            } else {
+#pragma unroll 1
+                for (int kbx = lane >> 2; kbx < 16; kbx += 8) {
+                    const auto rw0 = S27<8>::load(w0, kbx, iqs);
+                    const auto rw1 = S27<8>::load(w1, kbx, iqs);
+                    const auto rw2 = S27<8>::load(w2, kbx, iqs);
+                    const auto rw3 = S27<8>::load(w3, kbx, iqs);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sh + j * 16 + kbx;
+                        s0[j] += S27<8>::apply(rw0, xk, iqs);
+                        s1[j] += S27<8>::apply(rw1, xk, iqs);
+                        s2[j] += S27<8>::apply(rw2, xk, iqs);
+                        s3[j] += S27<8>::apply(rw3, xk, iqs);
+                    }
                 }
             }
 #pragma unroll
@@ -7144,11 +7203,24 @@ __global__ void __launch_bounds__(256) sm89_down_lds_q8_4r_kernel(const unsigned
                 }
             }
         };
-        switch (cn) {
-            case 1: run4(std::integral_constant<int, 1>{}); break;
-            case 2: run4(std::integral_constant<int, 2>{}); break;
-            case 3: run4(std::integral_constant<int, 3>{}); break;
-            default: run4(std::integral_constant<int, 4>{}); break;
+        if constexpr (MAX_NT == 4) {
+            switch (cn) {
+                case 1: run4(std::integral_constant<int, 1>{}); break;
+                case 2: run4(std::integral_constant<int, 2>{}); break;
+                case 3: run4(std::integral_constant<int, 3>{}); break;
+                default: run4(std::integral_constant<int, 4>{}); break;
+            }
+        } else {
+            switch (cn) {
+                case 1: run4(std::integral_constant<int, 1>{}); break;
+                case 2: run4(std::integral_constant<int, 2>{}); break;
+                case 3: run4(std::integral_constant<int, 3>{}); break;
+                case 4: run4(std::integral_constant<int, 4>{}); break;
+                case 5: run4(std::integral_constant<int, 5>{}); break;
+                case 6: run4(std::integral_constant<int, 6>{}); break;
+                case 7: run4(std::integral_constant<int, 7>{}); break;
+                default: run4(std::integral_constant<int, 8>{}); break;
+            }
         }
     }
 #endif
@@ -8028,7 +8100,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 case 8:
 #if !defined(__HIPCC__)
                     if (sm89_expert4r_on() && L.n_ff == 512 && L.tail_off == 0) {
-                        launch_pdl(sm89_gu_fused_q8_4r_kernel, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                        if (cap_entries > 32 && sm89_expert_t8_on()) {
+                            const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+                            launch_pdl(sm89_gu_fused_q8_4r_kernel<8>, gl, dim3(512), sh8, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                        } else {
+                            launch_pdl(sm89_gu_fused_q8_4r_kernel<4>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                        }
                         break;
                     }
 #endif
@@ -8257,7 +8334,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if !defined(__HIPCC__)
                     if (sm89_expert4r_on() && L.n_ff == 512 && L.tail_off == 0) {
                         const dim3 gl32((unsigned) (L.n_embd / 32), (unsigned) cap_groups);
-                        launch_pdl(sm89_down_lds_q8_4r_kernel, gl32, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                        if (cap_entries > 32 && sm89_expert_t8_on()) {
+                            const size_t sh8 = (size_t) 8 * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+                            launch_pdl(sm89_down_lds_q8_4r_kernel<8>, gl32, dim3(256), sh8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                        } else {
+                            launch_pdl(sm89_down_lds_q8_4r_kernel<4>, gl32, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                        }
                         break;
                     }
 #endif

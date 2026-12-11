@@ -47,6 +47,18 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
+#if !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
+/// Fuses native_swiglu_quantize_q8_1 (n_ff * ncols) with the 1-row BF16 shared-expert gate dot (n_embd == 2048) +
+/// sigmoid on 1 extra CTA (0-ULP identical to separate launches for ncols 2..8).
+void native_swiglu_quantize_q8_1_and_gate(const float* gate, const float* up, void* x_q8_1, int n_ff,
+                                          const float* x_f32, const uint16_t* gate_inp_bf16, float* g_sig_out,
+                                          int n_embd, int ncols, void* stream);
+/// Returns true when native_q8_0_mmvq_512_scaled can serve (weights, n_in==512, n_out, ncols in 2..8) on sm_89.
+bool native_q8_0_mmvq_512_scaled_supported(const void* weights, int n_in, int n_out, int ncols);
+/// 2-warp sm_89 0-ULP Q8_0 GEMV for n_in == 512 with inline epilogue multiply by g_sig[col].
+void native_q8_0_mmvq_512_scaled(const void* weights, const void* x_q8_1, const float* g_sig,
+                                 float* y, int n_in, int n_out, int ncols, void* stream);
+#endif
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);

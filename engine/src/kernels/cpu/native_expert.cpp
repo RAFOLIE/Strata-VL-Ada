@@ -781,6 +781,19 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
+    // On AVX2-only CPUs (e.g. Zen 3 Ryzen 9 5950X), 2-row multi-token Q8_0 (q8_0_dot_2r_nt) reads each gate+up pair
+    // once across up to 4 tokens and reuses activations across gate/up (0-ULP bit-exact, +5..31% at nt >= 2).
+    // STRATA_Q8_2R_NT: unset/1 = on for nt >= 2 (default on AVX2-only), 2 = on for nt >= 1, 0 = off.
+    static const int q8_2r_mode = [] {
+        if (!cpu_avx2_ok()) return 0;
+        if (const char* v = std::getenv("STRATA_Q8_2R_NT")) return std::atoi(v);
+        return cpu_avx512_ok() ? 0 : 1;
+    }();
+    if (f.gu_type == 8 && f.tail_off == 0 && q8_2r_mode > 0 && nt >= (q8_2r_mode >= 2 ? 1 : 2) &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     if (kq && f.gu_type == 12 && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
@@ -848,8 +861,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     const Tr dot = traits(f.gu_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // 0.2.23: on from 2 tokens, off for 1 (dot_x4_policy.hpp; #6552, #7075)
+    const bool x4_zen3_q8_nt1 = (x4_mode < 0 && q8_2r_mode == 1 && f.gu_type == 8 && f.tail_off == 0 && nt == 1);
     const strata::quant::DotX4Kernel* x4 =
-        (strata::quant::dot_x4_enabled(x4_mode, nt) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
+        ((strata::quant::dot_x4_enabled(x4_mode, nt) || x4_zen3_q8_nt1) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
             ? strata::quant::dot_x4_kernel((strata::quant::Type) f.gu_type, strata::quant::Arith::Avx2)
             : nullptr;
 #endif
@@ -941,6 +955,16 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
         return;
     }
+    static const int q8_2r_down_mode = [] {
+        if (!cpu_avx2_ok()) return 0;
+        if (const char* v = std::getenv("STRATA_Q8_2R_NT")) return std::atoi(v);
+        return cpu_avx512_ok() ? 0 : 1;
+    }();
+    if (f.d_type == 8 && f.tail_off == 0 && q8_2r_down_mode > 0 && nt >= (q8_2r_down_mode >= 2 ? 1 : 2) &&
+        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
@@ -988,8 +1012,9 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     const Tr dot = traits(f.d_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // see native_gu_rows_impl
+    const bool x4_zen3_q8_nt1 = (x4_mode < 0 && q8_2r_down_mode == 1 && f.d_type == 8 && f.tail_off == 0 && nt == 1);
     const strata::quant::DotX4Kernel* x4 =
-        (strata::quant::dot_x4_enabled(x4_mode, nt) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
+        ((strata::quant::dot_x4_enabled(x4_mode, nt) || x4_zen3_q8_nt1) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
             ? strata::quant::dot_x4_kernel((strata::quant::Type) f.d_type, strata::quant::Arith::Avx2)
             : nullptr;
 #endif

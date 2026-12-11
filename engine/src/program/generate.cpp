@@ -5945,6 +5945,48 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // STRATA_CUDA_STACK_BYTES=<N>: lower the per-thread CUDA ABI call stack limit once at context
+    // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
+    // Default 256 B on CUDA (all active kernels have 0 ABI recursion and <=80 B stack frame); =0 keeps CUDA default.
+    {
+        const char* stk_env = std::getenv("STRATA_CUDA_STACK_BYTES");
+        unsigned long long req = 256;
+        bool valid = true;
+        if (stk_env != nullptr && stk_env[0] != '\0') {
+            char* endp = nullptr;
+            req = std::strtoull(stk_env, &endp, 10);
+            if (endp == stk_env || *endp != '\0') {
+                std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not an integer; ignored\n", stk_env);
+                valid = false;
+            }
+        }
+        if (valid && req > 0) {
+            constexpr unsigned long long kMinStack = 64;
+            constexpr unsigned long long kMaxStack = 65536;
+            const size_t target = (size_t) std::min(std::max(req, kMinStack), kMaxStack);
+            (void) cudaFree(0);
+            size_t free_before = 0, total_b = 0, prev_lim = 0;
+            (void) cudaMemGetInfo(&free_before, &total_b);
+            (void) cudaDeviceGetLimit(&prev_lim, cudaLimitStackSize);
+            const cudaError_t se = cudaDeviceSetLimit(cudaLimitStackSize, target);
+            if (se != cudaSuccess) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%llu: cudaDeviceSetLimit(%zu) failed: %s\n",
+                             req, target, cudaGetErrorString(se));
+            } else {
+                size_t free_after = 0, cur_lim = 0;
+                (void) cudaMemGetInfo(&free_after, &total_b);
+                (void) cudaDeviceGetLimit(&cur_lim, cudaLimitStackSize);
+                const double delta_mib = ((double) free_after - (double) free_before) / 1048576.0;
+                std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%llu: cudaLimitStackSize %zu -> %zu B "
+                             "(reclaimed %+.1f MiB VRAM; free %.1f -> %.1f MiB)\n",
+                             req, prev_lim, cur_lim, delta_mib,
+                             (double) free_before / 1048576.0, (double) free_after / 1048576.0);
+            }
+        }
+    }
+#endif
     // ---- STRATA_EXPERT_NIBBLE=1 keeps the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as 4-bit codes in their VRAM
     // slots (strata/core/expert_nibble.hpp).  Unset or 0: nothing here runs, no table is set, and every slot size below is
     // the GGUF blob's, as before.  On: if anything would read a converted slot as GGUF blocks or write GGUF bytes into
@@ -9175,7 +9217,14 @@ int main(int argc, char** argv) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                int64_t rb = (int64_t) native_head.row_bytes();
+                if (strata::core::Dflash2Drafter::head_q4() && (g.n_embd % 32) == 0) {
+                    const int64_t q4b = (g.n_embd / 32) * 18;
+                    if (q4b < rb) rb = q4b;
+                }
+                bytes += (int64_t) (size / 4) * rb + (int64_t) size;
+            }
         }
         return bytes;
     };
@@ -10045,7 +10094,7 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (32 << 20) : 0);   // DFlash2's own draft head and logits (serve: tightened staging cushion), bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -24797,10 +24846,13 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_HAVE_DFLASH2)
+            const bool copy_ahead_on = strata::spec::suffix_copy_ahead_enabled();
 #if defined(STRATA_GPU_METAL)
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
+            const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                                   : strata::spec::df2_lookup_skip_min(8);
 #else
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+            const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                                   : strata::spec::df2_lookup_skip_min(0);
 #endif
             const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
             bool df2_deferred = false;
@@ -24809,7 +24861,7 @@ int main(int argc, char** argv) {
             int32_t dfr_anchor = 0;
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min): the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
-                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
+                if (o.suffix_draft <= 0 || gated_proposal || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
                 if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -24840,10 +24892,13 @@ int main(int argc, char** argv) {
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
-                    int n_pf = 0;
+                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (pruned to active DFlash2 window, PR #9334)
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                    strata::spec::WindowRuleIn wr_pf;
+                    wr_pf.use_mtp = use_mtp; wr_pf.draft_on = draft_on; wr_pf.df2_active = true;
+                    wr_pf.cap = cap; wr_pf.start = cap; wr_pf.spec_min_p = req_spec_min_p;
+                    wr_pf.draft_conf = o.draft_conf; wr_pf.dprob = dprob.data();
+                    const int n_pf = std::max(0, strata::spec::choose_window(wr_pf) - 1);
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                     auto pf = [&](int32_t tok) {
                         uint32_t rows16[strata::kernels::PLE_N_HEADS];
@@ -24878,13 +24933,16 @@ int main(int argc, char** argv) {
                 bool dfr_lookup = false;
                 int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
+                if (df2_deferred) {   // the draft skipped for a long lookup match: copy-ahead or policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                    if (kd > 0 && pk.lookup) {
-                        dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                    const strata::spec::SuffixCopyDecision scd = strata::spec::decide_deferred_suffix_window(
+                        copy_ahead_on, df2_skip_min, S_mtp, S_look, kd, md, sfx.last_source(), shadow_skip_min,
+                        pk.lookup, pk.t);
+                    if (scd.take_copy) {
+                        dfr_lookup = true; dfr_T = scd.window_t; dfr_match = md;
                         if (solo_df2_defer && n_stages == 1) {
                             if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
@@ -27431,10 +27489,13 @@ int main(int argc, char** argv) {
             }).detach();
         }
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
+        const bool copy_ahead_on = strata::spec::suffix_copy_ahead_enabled();
 #if defined(STRATA_GPU_METAL)
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
+        const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                               : strata::spec::df2_lookup_skip_min(8);
 #else
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
+        const int df2_skip_min = copy_ahead_on ? strata::spec::suffix_copy_gate(8)
+                                               : strata::spec::df2_lookup_skip_min(0);
 #endif
         const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
         bool df2_deferred = false;
@@ -27457,7 +27518,7 @@ int main(int argc, char** argv) {
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
-                if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
+                if (o.suffix_draft > 0 && !gated_proposal && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
                     const int ks = sfx.propose(o.spec - 1, sbuf.data());
                     if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -27526,13 +27587,16 @@ int main(int argc, char** argv) {
             bool dfr_lookup = false;
             int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-            if (df2_deferred) {   // the draft this round skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps, same rows)
+            if (df2_deferred) {   // the draft this round skipped for a long lookup match: copy-ahead or policy takes it, else the draft now (same taps, same rows)
                 df2_deferred = false;
                 const int kd = sfx.propose(o.spec - 1, sbuf.data());
                 const int md = sfx.last_match();
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                if (kd > 0 && pk.lookup) {
-                    dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                const strata::spec::SuffixCopyDecision scd = strata::spec::decide_deferred_suffix_window(
+                    copy_ahead_on, df2_skip_min, S_mtp, o.spec, kd, md, sfx.last_source(), shadow_skip_min,
+                    pk.lookup, pk.t);
+                if (scd.take_copy) {
+                    dfr_lookup = true; dfr_T = scd.window_t; dfr_match = md;
                     if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                 } else {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];

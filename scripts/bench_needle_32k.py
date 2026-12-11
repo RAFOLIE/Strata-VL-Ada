@@ -16,10 +16,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-STRATA_ROOT = Path(os.environ.get("LOCALAPPDATA", "")) / "Strata"
-CONTROL_ROOT = sorted((STRATA_ROOT / "components" / "control").glob("*"))[-1]
+CONTROL_ROOT = Path(r"C:\Users\11272\AppData\Local\Strata\components\control\0.1.78")
 CONTROL_PY = CONTROL_ROOT / "python" / "python.exe"
-BASE_CONFIG = sorted(p for p in (STRATA_ROOT / "install").glob("strata-qwen4-35b-a3b-*.json") if not p.name.endswith(".bak"))[0]
+BASE_CONFIG = Path(r"F:\strata-backup\20261211_orig\install\strata-qwen4-35b-a3b-ud-q8_k_xl.json")
 
 FILLER_SENTENCES = [
     "In modern heterogeneous GPU compute pipelines, scheduler alignment between host callback threads and stream priority queues prevents pipeline bubbles.",
@@ -71,16 +70,31 @@ def main() -> int:
     ap.add_argument("--extra-args", default="")
     ap.add_argument("--replace-arg", action="append", default=[])
     ap.add_argument("--use-live-config", action="store_true")
+    ap.add_argument("--drafter", choices=["mtp", "dflash2"], default="mtp")
     ap.add_argument("--tokens", type=int, default=34000)
     args = ap.parse_args()
 
-    cfg_src = BASE_CONFIG
+    cfg_src = (
+        Path(r"C:\Users\11272\AppData\Local\Strata\install\strata-qwen4-35b-a3b-ud-q8_k_xl.json")
+        if args.use_live_config
+        else BASE_CONFIG
+    )
     cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
     if args.exe:
         cfg["exe"] = args.exe
+        cfg["lib_dirs"] = [r"C:\Users\11272\AppData\Local\Strata\custom\q4_lite-4090"]
     cfg["port"] = args.port
     cfg["vision"] = None
     cfg["ui_vision_enabled"] = False
+    if args.drafter == "dflash2":
+        cfg["drafting"] = "dflash2"
+        cfg.pop("qwen4_mtp_mode", None)
+        cfg.pop("mtp", None)
+        cfg["dflash2_model"] = r"F:\model-strata\dflash2\qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+    else:
+        cfg["drafting"] = "mtp"
+        cfg["mtp"] = True
+        cfg["qwen4_mtp_mode"] = "on"
 
     arg_list = [a for a in cfg.get("args", []) if a != "--vision"]
     for rep in args.replace_arg:
@@ -165,13 +179,16 @@ def main() -> int:
         print(f"=== NEEDLE-32K SUMMARY: {passed}/{len(cases)} PASSED ===", flush=True)
         return 0 if passed == len(cases) else 1
     finally:
-        proc.terminate()
         try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except Exception:
             proc.kill()
-            proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         srv_log.close()
+        time.sleep(2.0)
 
 
 if __name__ == "__main__":

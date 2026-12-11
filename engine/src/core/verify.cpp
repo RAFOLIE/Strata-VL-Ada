@@ -3458,7 +3458,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
+        bool qdedup_pre = false;
         if (sh_fork && !sh_fork_late) {
+            if (g_qdedup() && !q8_ffn && strata::kernels::cpu::expert_layout().native &&
+                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size()) {
+                const auto& f_qd = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+                const bool q4s_l =
+#if defined(STRATA_HAVE_Q4S)
+                    (f_qd.gu_type == strata::core::kNativeTypeQ4s && f_qd.d_type == strata::core::kNativeTypeQ4s);
+#else
+                    false;
+#endif
+                if (!q4s_l && !f_qd.had_gu) {
+                    quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                    qdedup_pre = true;
+                }
+            }
             note_prio_fork(cs);
             cudaEventRecord(ev_fork_, cs);
             cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
@@ -3616,10 +3631,43 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+#if !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
+                static const bool db_store_res = [] {
+                    if (const char* v = std::getenv("STRATA_DOORBELL_STORE")) return v[0] != '0';
+#if defined(STRATA_USE_HIP)
+                    return false;
+#else
+                    return true;
+#endif
+                }();
+                if (db_store_res) {
+#ifdef STRATA_WITH_LOOP
+                    const uint32_t ring_val = (uint32_t) ((int64_t) sidx * G + grp + 1);
+#else
+                    const uint32_t ring_val = (uint32_t) ((l - lb_) * G + grp + 1);
+#endif
+                    doorbell_publish_res_value(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N,
+                                               (int64_t) n * K, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring_val, cs);
+                } else
+#endif
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
             if (sh_fork_late) {
+                if (g_qdedup() && !q8_ffn && strata::kernels::cpu::expert_layout().native &&
+                    (size_t) l < strata::kernels::cpu::expert_layout().fmt.size()) {
+                    const auto& f_qd = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+                    const bool q4s_l =
+#if defined(STRATA_HAVE_Q4S)
+                        (f_qd.gu_type == strata::core::kNativeTypeQ4s && f_qd.d_type == strata::core::kNativeTypeQ4s);
+#else
+                        false;
+#endif
+                    if (!q4s_l && !f_qd.had_gu) {
+                        quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                        qdedup_pre = true;
+                    }
+                }
                 note_prio_fork(cs);
                 cudaEventRecord(ev_fork_, cs);
                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
@@ -3680,7 +3728,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    (qdedup || sh_reuse_q8) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+                                    (qdedup || qdedup_pre || sh_reuse_q8) ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
 #ifdef STRATA_Q4_OPT   // (lfuse_on is true for n == 1 on this shape; the gate / up pair bit stays n > 1)
 #define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0)
 #else
@@ -3718,7 +3766,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            } else if (!qdedup && !q8_ffn) {
+            } else if (!qdedup && !qdedup_pre && !q8_ffn) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
         } else
@@ -4170,7 +4218,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             FusedGrArgs fa[kFusedGrWideT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
+                a.R = Rt(t); a.R_out = Rt(t); a.apply = fuse_head_gr;
+                if (fuse_head_gr) {
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
+                    a.inject_out = head_inj_;
+                }
                 a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;

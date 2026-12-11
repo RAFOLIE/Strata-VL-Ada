@@ -22,4 +22,8 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 /// x = one row of nb Q8_0 blocks; act[t] = a row of nb Q8_0 blocks; nt >= 1; res[0..nt).
 void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res);
 
+/// Two weight rows (x0, x1) of nb Q8_0 blocks against act[0..nt), nt >= 1; res0/res1[0..nt). Bit-exact to dot_q8_0_q8_0.
+void q8_0_dot_2r_nt(const block_q8_0* x0, const block_q8_0* x1, int nb, const void* const* act, int nt,
+                    float* res0, float* res1);
+
 }  // namespace strata::kernels::cpu::kqd

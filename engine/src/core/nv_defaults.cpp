@@ -160,6 +160,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_GRAPH_PRIO", "1"},
             {"STRATA_FUSE_WAIT", "2"},
             {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_PF_HC_REGION", "1"},
+            {"STRATA_Q6K_CPASYNC", "1"},
+            {"STRATA_SELECT_F16", "3"},
+            {"STRATA_HC_SOA128", "1"},
+            {"STRATA_GDN_PIPE_T8", "1"},
+            {"STRATA_VERIFY_QDEDUP", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {

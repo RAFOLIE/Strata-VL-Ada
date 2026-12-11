@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include "strata/spec/ubtree.hpp"
+#include "strata/spec/dflash2_vocab_band.hpp"
 
 #include <vector>
 
@@ -53,8 +54,20 @@ public:
     /// `head_device` >= 0 and not this card's: the head sits on another card (a layer split's last stage); the draft vocabulary's rows are gathered there and
     /// copied over once, so the drafter can sit on the first stage's card.
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
-    /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
-    static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// STRATA_DF2_HEAD=native (default on q4_lite CUDA): bind() runs the draft head on the target's resident head
+    /// with the dynamic 131K vocab band (0 extra head VRAM, +69..+100 expert slots, 0% quant loss on draft logits).
+    /// Set STRATA_DF2_HEAD=q4 (116.8 MiB Q4_0 subset) or STRATA_DF2_HEAD=q8 (220.6 MiB Q8_0 subset) to override.
+    static bool head_native() {
+        const char* e = std::getenv("STRATA_DF2_HEAD");
+        if (e != nullptr && e[0] != '\0') return e[0] == 'n' || e[0] == 'N';
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        return true;
+#else
+        return false;
+#endif
+    }
+    /// STRATA_DF2_HEAD=q4 (CUDA): requantizes the pruned draft_vocab.bin head rows to Q4_0 (116.8 MiB vs 220.6 MiB, ~2x less draft-head bandwidth).
+    static bool head_q4() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && (e[0] == 'q' || e[0] == 'Q' || e[0] == '4'); }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -181,8 +194,8 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, bool full_vocab = true);
+    bool capture(int n, const float* taps, std::string& err, bool full_vocab = true);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -249,6 +262,11 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_full_[kRows + 1] = {};
+    cudaGraphExec_t exec_tree_full_[kRows + 1] = {};
+    int64_t head_row_bytes_ = 0;
+    strata::spec::Df2VocabBand vocab_band_{};
+    strata::spec::Df2MidVocabState midvocab_{};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;

@@ -1721,6 +1721,75 @@ __global__ void topk_part_kernel(const float* logits_, int n, float* cval_, int3
     }
 }
 
+// Split-band top-16 partial reduction over [0, n_prefix) U [tail_start, tail_start + n_tail).
+// Inspired by GPTware TensorFold split-vocab top-16 (Copyright 2026 GPTware / TensorFold contributors, Apache-2.0).
+__global__ void topk_part_band_kernel(const float* logits_prefix_, int n_prefix,
+                                      const float* logits_tail_, int tail_start, int n_tail,
+                                      float* cval_, int32_t* cidx_) {
+    const float* DF2_PDL_RESTRICT logits_prefix = logits_prefix_;
+    const float* DF2_PDL_RESTRICT logits_tail = logits_tail_;
+    float* DF2_PDL_RESTRICT cval = cval_;
+    int32_t* DF2_PDL_RESTRICT cidx = cidx_;
+    __shared__ float vals[TK_CHUNK_MAX];
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    __shared__ int win;
+    const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
+    const int total = n_prefix + n_tail;
+    const int cs = (total + kDf2TopBlocks - 1) / kDf2TopBlocks;
+    const int c0 = blk * cs, c1 = min(c0 + cs, total);
+    pdl_wait();
+    float my_v = -INFINITY;
+    int my_i = 0x7fffffff;
+    for (int i = tid; i < cs; i += 256) {
+        const int g = c0 + i;
+        float lv = -INFINITY;
+        if (g < c1) {
+            lv = (g < n_prefix)
+                     ? logits_prefix[(size_t) row * (size_t) n_prefix + g]
+                     : logits_tail[(size_t) row * (size_t) n_tail + (g - n_prefix)];
+        }
+        vals[i] = lv;
+        if (better(lv, i, my_v, my_i)) { my_v = lv; my_i = i; }
+    }
+    __syncthreads();
+    for (int k = 0; k < kDf2TopK; ++k) {
+        if (k > 0 && win >= 0 && (win & 255) == tid) {
+            my_v = -INFINITY;
+            my_i = 0x7fffffff;
+            for (int i = tid; i < cs; i += 256)
+                if (better(vals[i], i, my_v, my_i)) { my_v = vals[i]; my_i = i; }
+        }
+        float bv = my_v;
+        int bi = my_i;
+        df2_topk_step<16>(bv, bi);
+        df2_topk_step<8>(bv, bi);
+        df2_topk_step<4>(bv, bi);
+        df2_topk_step<2>(bv, bi);
+        df2_topk_step<1>(bv, bi);
+        if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+        __syncthreads();
+        if (k == kDf2TopK - 1) pdl_trigger();
+        if (tid == 0) {
+            float v = wv[0];
+            int ix = wi[0];
+            for (int w = 1; w < 8; ++w)
+                if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; }
+            const size_t o = ((size_t) row * kDf2TopBlocks + blk) * kDf2TopK + k;
+            cval[o] = v;
+            if (v == -INFINITY) {
+                cidx[o] = -1;
+            } else {
+                const int g = c0 + ix;
+                cidx[o] = (g < n_prefix) ? g : (tail_start + (g - n_prefix));
+            }
+            win = (v != -INFINITY) ? ix : -1;
+            if (v != -INFINITY) vals[ix] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, const int32_t* idx_map,
                                   float* val_, int32_t* tok_) {
     const float* DF2_PDL_RESTRICT cval = cval_;
@@ -1987,6 +2056,21 @@ bool df2_dev_is_sm120(int dev) {
         return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
     });
 }
+
+bool df2_dev_is_sm89(int dev) {
+    if (strata::qwen_defaults_026()) return false;
+    if (const char* e = std::getenv("STRATA_SM89_PERF"); e != nullptr && e[0] == '0') return false;
+    static strata::core::PerDeviceFlag<> sm89_dev;
+    return sm89_dev.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return maj == 8 && mnr == 9;
+    });
+}
 #endif
 
 }  // namespace
@@ -2158,9 +2242,9 @@ static int df2_q4_auto(int rows) {
     if (rdna34) return rows <= 640 ? 31 : 26;
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
-        // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
-        // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
+    if (df2_current_dev(dev) && (df2_dev_is_sm120(dev) || df2_dev_is_sm89(dev))) {
+        // Measured RTX 5090 (sm_120) & RTX 4090 (sm_89) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
+        // <=3072: v31 (1w x 1r), <=6144: v40 (1w x 2r), >6144: v45 (1w x 8r); all 0B stack spill on sm_89.
         return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
     }
 #endif
@@ -2178,8 +2262,8 @@ static int df2_q4_auto(int rows) {
 static int df2_q8_auto(int rows) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
-        // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
+    if (df2_current_dev(dev) && (df2_dev_is_sm120(dev) || df2_dev_is_sm89(dev))) {
+        // Measured RTX 5090 (sm_120) & RTX 4090 (sm_89) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
         // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
         return rows <= 3072 ? 24 : 26;
     }
@@ -2377,6 +2461,20 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     check("topk_part");
     launch_pdl(topk_merge_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, idx_map, val, tok);
     check("topk_merge");
+}
+
+void df2_topk_band(const float* logits_prefix, int n_prefix, const float* logits_tail, int tail_start, int n_tail,
+                   int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+    const int total = n_prefix + n_tail;
+    if ((total + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX)
+        throw std::invalid_argument("df2_topk_band: too many logits per row");
+    float* cval = reinterpret_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
+    launch_pdl(topk_part_band_kernel, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream,
+               logits_prefix, n_prefix, logits_tail, tail_start, n_tail, cval, cidx);
+    check("topk_part_band");
+    launch_pdl(topk_merge_kernel, dim3(rows), dim3(256), 0, (cudaStream_t) stream, cval, cidx, nullptr, val, tok);
+    check("topk_merge_band");
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,

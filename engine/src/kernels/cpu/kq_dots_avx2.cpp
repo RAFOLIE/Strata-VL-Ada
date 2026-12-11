@@ -25,7 +25,7 @@ inline float h2f(uint16_t h) { return _cvtsh_ss(h); }
 #endif
 
 inline uint32_t ld32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
-inline uint16_t ld16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+inline uint16_t ld16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 inline float ldf(const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; }
 inline __m256i ld256(const uint8_t* p) { return _mm256_loadu_si256((const __m256i*)p); }
 
@@ -147,6 +147,50 @@ void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, fl
             }
         }
         for (int t = 0; t < n; ++t) res[t0 + t] = tree8(acc[t]);
+    }
+}
+
+namespace {
+template <int N>
+inline void q8_0_dot_2r_n(const uint8_t* x0, const uint8_t* x1, int nb,
+                          const void* const* act, float* r0, float* r1) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a0[N], a1[N];
+    for (int t = 0; t < N; ++t) { a0[t] = _mm256_setzero_ps(); a1[t] = _mm256_setzero_ps(); }
+    for (int i = 0; i < nb; ++i) {
+        const size_t off = (size_t)i * 34;
+        const uint8_t* b0 = x0 + off;
+        const uint8_t* b1 = x1 + off;
+        const __m256i w0 = ld256(b0 + 2);
+        const __m256i w1 = ld256(b1 + 2);
+        const __m256i aw0 = _mm256_sign_epi8(w0, w0);
+        const __m256i aw1 = _mm256_sign_epi8(w1, w1);
+        const float dw0 = h2f(ld16(b0));
+        const float dw1 = h2f(ld16(b1));
+        for (int t = 0; t < N; ++t) {
+            const uint8_t* yb = (const uint8_t*)act[t] + off;
+            const __m256i yv = ld256(yb + 2);
+            const float dy = h2f(ld16(yb));
+            a0[t] = acc_step(a0[t], dw0 * dy, _mm256_madd_epi16(_mm256_maddubs_epi16(aw0, _mm256_sign_epi8(yv, w0)), ones));
+            a1[t] = acc_step(a1[t], dw1 * dy, _mm256_madd_epi16(_mm256_maddubs_epi16(aw1, _mm256_sign_epi8(yv, w1)), ones));
+        }
+    }
+    for (int t = 0; t < N; ++t) { r0[t] = tree8(a0[t]); r1[t] = tree8(a1[t]); }
+}
+}  // namespace
+
+void q8_0_dot_2r_nt(const block_q8_0* x0, const block_q8_0* x1, int nb, const void* const* act, int nt,
+                    float* res0, float* res1) {
+    const uint8_t* p0 = (const uint8_t*)x0;
+    const uint8_t* p1 = (const uint8_t*)x1;
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int n = (nt - t0) < 4 ? (nt - t0) : 4;
+        switch (n) {
+            case 4: q8_0_dot_2r_n<4>(p0, p1, nb, act + t0, res0 + t0, res1 + t0); break;
+            case 3: q8_0_dot_2r_n<3>(p0, p1, nb, act + t0, res0 + t0, res1 + t0); break;
+            case 2: q8_0_dot_2r_n<2>(p0, p1, nb, act + t0, res0 + t0, res1 + t0); break;
+            default: q8_0_dot_2r_n<1>(p0, p1, nb, act + t0, res0 + t0, res1 + t0); break;
+        }
     }
 }
 
