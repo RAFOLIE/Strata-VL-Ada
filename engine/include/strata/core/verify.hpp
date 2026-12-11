@@ -710,6 +710,7 @@ private:
     uint32_t* hdrop_d_ = nullptr;
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
+    void* hgl_pool_ = nullptr;           ///< persistent HostGraphLaunch worker (owned on CUDA/HIP builds)
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);

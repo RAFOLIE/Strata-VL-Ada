@@ -2425,9 +2425,14 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    const bool halo_pipe_minp = strata::core::halo_q4_active() && min_p > 0.0f && !cp && !chain_rule_ &&
+    static const bool pipe_minp_env = [] {
+        const char* e = std::getenv("STRATA_MTP_PIPE_MINP");
+        return e != nullptr && e[0] == '1';
+    }();
+    const bool halo_pipe_minp = (strata::core::halo_q4_active() || pipe_minp_env) && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
-    if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
+    const bool pipe_chain = pipe_minp_env && chain_rule_ && !cp && max_steps > 0 && max_steps <= 3 && !g_dt.on && !g_mp.on;
+    if ((((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_) || pipe_chain) && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -2457,10 +2462,23 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = pj;
             n = j + 1;
             prefetch_ple(dj);
-            if (halo_pipe_minp && pj < min_p) {
+            if (pipe_chain ? !chain_rule_(j, pj) : (halo_pipe_minp && pj < min_p)) {
                 stopped = true;
                 break;
             }
+        }
+        // Spin on the last step's mapped output before cudaStreamSynchronize so Windows WDDM
+        // skips kernel-mode interrupt wakeup (~15-45 us) when all pipelined steps finish.
+        {
+            const int last_j = max_steps - 1;
+            uint32_t spins = 0;
+            while (((volatile int32_t*) h_out_)[last_j] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+                strata_cpu_pause();
+#endif
+                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+            }
+            strata_load_fence();
         }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
@@ -2469,7 +2487,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (!stopped) {
             const int last = max_steps - 1;
             drafts[last] = ((volatile int32_t*) h_out_)[last];
-            if (probs) probs[last] = ((volatile float*) h_prob_)[last];
+            const float plast = ((volatile float*) h_prob_)[last];
+            if (probs) probs[last] = plast;
+            if (pipe_chain) (void) chain_rule_(last, plast);
             prefetch_ple(drafts[last]);
             n = max_steps;
         }

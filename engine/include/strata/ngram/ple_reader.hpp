@@ -72,6 +72,13 @@ public:
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
 
+    /// Synchronous bulk fetch for prompt chunks (`n` rows into `out_raw`). On Windows with `n >= 1024`,
+    /// `io_thread == true`, and no injected delay, partitions unique pages across independent file/IOCP shards
+    /// to saturate NVMe random-read IOPS without mutex contention; falls back to `issue` + `collect` otherwise.
+    /// When `fill_zero_iq4` is true (and `row_bytes == 90`), out-of-range rows receive the IQ4_NL +0.0f encoding
+    /// (scale 0, code 8 in every nibble) instead of raw zero bytes.
+    bool read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::string& err, bool fill_zero_iq4 = false);
+
     /// Keep the SSD awake while the table is in use (io_thread mode only; call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`.
     /// Some SSDs drop into a power state after ~250 ms without a command and stall the next reads 50-150 ms

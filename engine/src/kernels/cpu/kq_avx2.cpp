@@ -87,6 +87,22 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+    if (type == 8 && nt > MAXT) {
+        // Prefill multi-token path (nt = 9..64): keep the 5.4 KiB gate+up row pair hot in L1D across all tokens
+        // instead of re-streaming the expert blob from DDR4 every 8 tokens (0-ULP bitwise identical).
+        constexpr int kPrefillTile = 64;
+        const int nb = n / QK8_0;
+        float g[kPrefillTile], u[kPrefillTile];
+        for (int t0 = 0; t0 < nt; t0 += kPrefillTile) {
+            const int m = nt - t0 < kPrefillTile ? nt - t0 : kPrefillTile;
+            for (int r = r0; r < r1; ++r) {
+                kqd::q8_0_dot_2r_nt((const block_q8_0*) (blob + (size_t) r * gu_row),
+                                    (const block_q8_0*) (blob + up_off + (size_t) r * gu_row), nb, act + t0, m, g, u);
+                for (int t = 0; t < m; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float g[MAXT], u[MAXT];
@@ -110,6 +126,28 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    if (type == 8 && nt > MAXT) {
+        constexpr int kPrefillTile = 64;
+        const int nb = n / QK8_0;
+        float s0[kPrefillTile], s1[kPrefillTile];
+        for (int t0 = 0; t0 < nt; t0 += kPrefillTile) {
+            const int m = nt - t0 < kPrefillTile ? nt - t0 : kPrefillTile;
+            int r = r0;
+            for (; r + 2 <= r1; r += 2) {
+                kqd::q8_0_dot_2r_nt((const block_q8_0*) (w + (size_t) r * row_bytes),
+                                    (const block_q8_0*) (w + (size_t) (r + 1) * row_bytes), nb, act + t0, m, s0, s1);
+                for (int t = 0; t < m; ++t) {
+                    out[t0 + t][r] = s0[t];
+                    out[t0 + t][r + 1] = s1[t];
+                }
+            }
+            for (; r < r1; ++r) {
+                kqd::q8_0_dot_nt((const block_q8_0*) (w + (size_t) r * row_bytes), nb, act + t0, m, s0);
+                for (int t = 0; t < m; ++t) out[t0 + t][r] = s0[t];
+            }
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         if (type == 8) {

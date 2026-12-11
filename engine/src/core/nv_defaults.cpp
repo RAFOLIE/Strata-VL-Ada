@@ -166,6 +166,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_HC_SOA128", "1"},
             {"STRATA_GDN_PIPE_T8", "1"},
             {"STRATA_VERIFY_QDEDUP", "1"},
+            {"STRATA_MTP_PIPE_MINP", "1"},
+            {"STRATA_DF2_SPIN_WAIT", "1"},
+            {"STRATA_FUSE_HITS", "1"},
+            {"STRATA_HCD_EXACT", "1"},
+            {"STRATA_QFUSE_HC", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {

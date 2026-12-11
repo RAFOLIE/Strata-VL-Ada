@@ -740,7 +740,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        if (strata::core::rdna23_cpu_active() && n >= 512) {   // (false on a refused card and in a CUDA build: generate.cpp clears the gate)
+        if (n >= 512) {
             std::vector<uint32_t> unique_rows;
             unique_rows.reserve(n);
             std::vector<uint32_t> row_map(n);
@@ -778,8 +778,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 }
             }
             std::vector<uint8_t> raw(unique_rows.size() * impl_->rb);
-            const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
-            if (!impl_->reader.collect(ticket, err)) return false;
+            if (!impl_->reader.read_batch(unique_rows.data(), unique_rows.size(), raw.data(), err)) return false;
             if (!Impl::check_on() && n >= 2048) {
                 const unsigned n_thr = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
                 std::vector<std::thread> workers;
@@ -967,6 +966,22 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
+}
+
+bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err) {
+    err.clear();
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->fmt == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    if (impl_->mode == PleIo::Direct) {
+        if (impl_->pending) { err = "PleTable::gather_raw_iq4nl while a token is in flight"; return false; }
+        if (!impl_->reader.is_open()) { err = "PleTable::gather_raw_iq4nl: reader not open"; return false; }
+        wait_prefetches();
+        const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+        if (!impl_->reader.read_batch(rows, n, out, err, /*fill_zero_iq4=*/true)) return false;
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
+    return gather_raw_iq4nl(rows, n_tokens, out);
 }
 
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had

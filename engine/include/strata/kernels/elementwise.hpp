@@ -120,6 +120,9 @@ void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_exper
 void signal_stream_done(uint32_t* d_ptr, uint32_t val, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
+/// Same as copy_rows_from_mapped, but skips writing zeros to GPU hit rows (used when combine reads hit_out directly).
+void copy_rows_from_mapped_nozero(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
+                                  const int32_t* count, void* stream);
 /// copy_rows_from_mapped after spinning on *flag >= value (every block's thread 0 polls the mapped flag; the
 /// wait_flag_ge launch it replaces is one dependent kernel node, ~2.4 us on a gfx1201 graph).
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,

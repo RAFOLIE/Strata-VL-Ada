@@ -4,14 +4,22 @@
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace strata::ngram {
 
@@ -36,6 +44,8 @@ constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
+    uint64_t set_mask = 0;
+    bool pow2 = false;
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
@@ -44,6 +54,8 @@ struct RowCache {
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
         sets = rows / WAYS;
+        pow2 = sets > 0 && (sets & (sets - 1)) == 0;
+        set_mask = pow2 ? (sets - 1) : 0;
         rb = row_bytes;
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
@@ -54,16 +66,20 @@ struct RowCache {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
+    uint64_t set_index(uint32_t row) const {
+        const uint64_t h = mix(row);
+        return pow2 ? (h & set_mask) : (h % sets);
+    }
     const uint8_t* find(uint32_t row) const {
         if (sets == 0) return nullptr;
-        const uint64_t s = mix(row) % sets;
+        const uint64_t s = set_index(row);
         for (uint32_t w = 0; w < WAYS; ++w)
             if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
         if (sets == 0 || find(row) != nullptr) return;
-        const uint64_t s = mix(row) % sets;
+        const uint64_t s = set_index(row);
         uint32_t w = next[s];
         next[s] = (uint8_t) ((w + 1) % WAYS);
         if (keys[s * WAYS + w] == EMPTY) ++used;
@@ -71,6 +87,408 @@ struct RowCache {
         std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
     }
 };
+
+inline void fill_zero_iq4_row(uint8_t* dst) {
+    for (int b = 0; b < 5; ++b) {
+        uint8_t* blk = dst + (size_t) b * 18;
+        blk[0] = 0;
+        blk[1] = 0;
+        std::memset(blk + 2, 0x88, 16);
+    }
+}
+
+#if defined(_WIN32)
+std::wstring ple_wide_path_in(const std::string& path, UINT cp) {
+    const DWORD flags = cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    const int n = MultiByteToWideChar(cp, flags, path.c_str(), -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w((size_t) n, L'\0');
+    if (MultiByteToWideChar(cp, flags, path.c_str(), -1, w.data(), n) <= 0) return std::wstring();
+    w.resize((size_t) n - 1);
+    return w;
+}
+
+HANDLE open_unbuffered_overlapped(const std::string& path) {
+    const std::wstring as_utf8 = ple_wide_path_in(path, CP_UTF8);
+    std::wstring as_acp = GetACP() == CP_UTF8 ? std::wstring() : ple_wide_path_in(path, CP_ACP);
+    if (as_acp == as_utf8) as_acp.clear();
+    const std::wstring* const candidates[2] = {&as_utf8, &as_acp};
+    for (const std::wstring* wp : candidates) {
+        if (wp->empty()) continue;
+        HANDLE h = CreateFileW(wp->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h != INVALID_HANDLE_VALUE) return h;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+int ple_shard_count() {
+    if (const char* v = std::getenv("STRATA_PLE_SHARDS"); v != nullptr && v[0] != '\0') {
+        const int n = std::atoi(v);
+        if (n <= 0) return 0;
+        return std::clamp(n, 2, 16);
+    }
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    return (int) std::clamp(hw / 2u, 4u, 12u);
+}
+
+struct BatchMiss {
+    uint64_t first_page;
+    uint32_t length;
+    uint32_t row;
+    uint32_t in_page;
+    uint8_t* dst;
+};
+
+struct PageSpan {
+    uint64_t offset;
+    uint32_t length;
+    uint32_t start;
+    uint32_t count;
+};
+
+struct ShardReq {
+    OVERLAPPED ov;
+    uint32_t slot;
+};
+
+/// Persistent sharded direct-IO pool for Windows prompt prefill: each shard owns its own unbuffered HANDLE,
+/// IOCP port, aligned 2-page slab, and worker thread — zero shared locks during NVMe I/O.
+struct WinShardPool {
+    struct Shard {
+        HANDLE file = INVALID_HANDLE_VALUE;
+        HANDLE port = nullptr;
+        uint8_t* slab = nullptr;
+        uint32_t qd = 0;
+        std::vector<ShardReq> reqs;
+        std::vector<uint32_t> slot_span;
+        std::vector<uint32_t> free_slots;
+        std::vector<std::vector<BatchMiss>> out_buckets;   // [K] written in phase 1
+        std::vector<BatchMiss> my_misses;                  // gathered + sorted in phase 2
+        std::vector<PageSpan> spans;
+        uint64_t hits = 0;
+        uint64_t dedup = 0;
+        uint64_t reads = 0;
+        uint64_t bytes = 0;
+        bool ok = true;
+        std::string err;
+    };
+
+    int k = 0;
+    bool initialized = false;
+    bool failed = false;
+    std::vector<Shard> shards;
+    std::vector<std::thread> threads;
+
+    std::mutex mu;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    bool stop = false;
+    uint64_t gen = 0;
+    int done_count = 0;
+
+    // Active batch parameters (immutable while workers run)
+    const uint32_t* cur_rows = nullptr;
+    size_t cur_n = 0;
+    uint8_t* cur_out = nullptr;
+    const RowCache* cur_cache = nullptr;
+    uint64_t cur_table_offset = 0;
+    uint64_t cur_n_rows = 0;
+    uint32_t cur_rb = 0;
+    uint64_t cur_first_page = 0;
+    uint64_t cur_total_pages = 1;
+    bool cur_zero_iq4 = false;
+    std::atomic<int> phase1_done{0};
+
+    bool ensure_init(const std::string& path, uint32_t max_inflight) {
+        if (initialized) return !failed;
+        initialized = true;
+        k = ple_shard_count();
+        if (k < 2) { failed = true; return false; }
+        const uint32_t target_qd = std::max<uint32_t>(max_inflight, 256u);
+        const uint32_t qd_per = std::clamp<uint32_t>((target_qd + (uint32_t) k - 1u) / (uint32_t) k, 24u, 64u);
+        shards.resize((size_t) k);
+        for (int i = 0; i < k; ++i) {
+            Shard& s = shards[(size_t) i];
+            s.qd = qd_per;
+            s.file = open_unbuffered_overlapped(path);
+            if (s.file == INVALID_HANDLE_VALUE) { shutdown(); failed = true; return false; }
+            s.port = CreateIoCompletionPort(s.file, nullptr, 0, 1);
+            if (s.port == nullptr) { shutdown(); failed = true; return false; }
+            s.slab = (uint8_t*) DirectFile::alloc_aligned((size_t) qd_per * 2 * PAGE);
+            if (s.slab == nullptr) { shutdown(); failed = true; return false; }
+            s.reqs.resize(qd_per);
+            s.slot_span.resize(qd_per, 0);
+            s.free_slots.reserve(qd_per);
+            s.out_buckets.resize((size_t) k);
+        }
+        stop = false;
+        threads.reserve((size_t) k);
+        try {
+            for (int i = 0; i < k; ++i) {
+                threads.emplace_back([this, i] {
+                    strata::aux_cpus::pin_current_thread();
+                    worker_main(i);
+                });
+            }
+        } catch (...) {
+            shutdown();
+            failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    void shutdown() {
+        if (!threads.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_start.notify_all();
+            for (auto& t : threads) if (t.joinable()) t.join();
+            threads.clear();
+        }
+        for (auto& s : shards) {
+            if (s.port != nullptr) CloseHandle(s.port);
+            if (s.file != INVALID_HANDLE_VALUE) CloseHandle(s.file);
+            DirectFile::free_aligned(s.slab);
+        }
+        shards.clear();
+        k = 0;
+        initialized = false;
+        failed = false;
+        stop = false;
+    }
+
+    ~WinShardPool() { shutdown(); }
+
+    void worker_main(int tid) {
+        uint64_t my_gen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_start.wait(lk, [&] { return stop || gen != my_gen; });
+                if (stop) return;
+                my_gen = gen;
+            }
+            run_shard(tid);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (++done_count == k) cv_done.notify_one();
+            }
+        }
+    }
+
+    void run_shard(int tid) {
+        Shard& s = shards[(size_t) tid];
+        const size_t lo = (cur_n * (size_t) tid) / (size_t) k;
+        const size_t hi = (cur_n * (size_t) (tid + 1)) / (size_t) k;
+        const uint32_t rb = cur_rb;
+        const uint64_t n_rows = cur_n_rows;
+        const uint64_t table_off = cur_table_offset;
+        const uint64_t first_p = cur_first_page;
+        const uint64_t tot_p = cur_total_pages;
+        const RowCache& cache = *cur_cache;
+
+        s.hits = 0;
+        s.dedup = 0;
+        s.reads = 0;
+        s.bytes = 0;
+        s.ok = true;
+        s.err.clear();
+        for (int b = 0; b < k; ++b) s.out_buckets[(size_t) b].clear();
+
+        // Phase 1: parallel read-only RowCache lookup + LBA bucketing
+        for (size_t i = lo; i < hi; ++i) {
+            const uint32_t r = cur_rows[i];
+            uint8_t* dst = cur_out + i * rb;
+            if (r >= n_rows) {
+                if (cur_zero_iq4) fill_zero_iq4_row(dst);
+                else std::memset(dst, 0, rb);
+                continue;
+            }
+            if (const uint8_t* hit = cache.find(r)) {
+                std::memcpy(dst, hit, rb);
+                ++s.hits;
+                continue;
+            }
+            const uint64_t at = table_off + (uint64_t) r * rb;
+            const uint64_t fp = at >> 12;
+            const uint64_t ep = (at + rb - 1) >> 12;
+            const uint32_t len = (uint32_t) ((ep - fp + 1) << 12);
+            const uint64_t rel = fp >= first_p ? (fp - first_p) : 0;
+            uint32_t b = (uint32_t) ((rel * (uint64_t) k) / tot_p);
+            if (b >= (uint32_t) k) b = (uint32_t) (k - 1);
+            s.out_buckets[b].push_back(BatchMiss{fp, len, r, (uint32_t) (at - (fp << 12)), dst});
+        }
+
+        // Fast barrier between phase 1 and phase 2
+        if (phase1_done.fetch_add(1, std::memory_order_acq_rel) + 1 < k) {
+            while (phase1_done.load(std::memory_order_acquire) < k) {
+                YieldProcessor();
+            }
+        }
+
+        // Phase 2: gather all misses destined for this shard's LBA range, sort, merge same-page, issue NVMe reads
+        size_t total_m = 0;
+        for (int src = 0; src < k; ++src) total_m += shards[(size_t) src].out_buckets[(size_t) tid].size();
+        s.my_misses.clear();
+        if (total_m == 0) return;
+        s.my_misses.reserve(total_m);
+        for (int src = 0; src < k; ++src) {
+            const auto& v = shards[(size_t) src].out_buckets[(size_t) tid];
+            s.my_misses.insert(s.my_misses.end(), v.begin(), v.end());
+        }
+        std::sort(s.my_misses.begin(), s.my_misses.end(), [](const BatchMiss& a, const BatchMiss& b) {
+            return a.first_page != b.first_page ? a.first_page < b.first_page : a.row < b.row;
+        });
+
+        s.spans.clear();
+        s.spans.reserve(s.my_misses.size());
+        for (size_t idx = 0; idx < s.my_misses.size();) {
+            const uint64_t fp = s.my_misses[idx].first_page;
+            uint32_t len = s.my_misses[idx].length;
+            size_t end = idx + 1;
+            while (end < s.my_misses.size() && s.my_misses[end].first_page == fp) {
+                if (s.my_misses[end].length > len) len = s.my_misses[end].length;
+                ++s.dedup;
+                ++end;
+            }
+            s.spans.push_back(PageSpan{fp << 12, len, (uint32_t) idx, (uint32_t) (end - idx)});
+            idx = end;
+        }
+
+        s.free_slots.clear();
+        for (uint32_t sl = s.qd; sl-- > 0;) s.free_slots.push_back(sl);
+        size_t next_span = 0;
+        uint32_t inflight = 0;
+        uint32_t beat_ctr = 0;
+        OVERLAPPED_ENTRY entries[32];
+
+        while ((s.ok && next_span < s.spans.size()) || inflight > 0) {
+            while (s.ok && next_span < s.spans.size() && !s.free_slots.empty()) {
+                const uint32_t sl = s.free_slots.back();
+                s.free_slots.pop_back();
+                const uint32_t sp_idx = (uint32_t) next_span++;
+                const PageSpan& sp = s.spans[sp_idx];
+                ShardReq& rq = s.reqs[sl];
+                std::memset(&rq.ov, 0, sizeof(OVERLAPPED));
+                rq.ov.Offset = (DWORD) (sp.offset & 0xFFFFFFFFull);
+                rq.ov.OffsetHigh = (DWORD) (sp.offset >> 32);
+                rq.slot = sl;
+                s.slot_span[sl] = sp_idx;
+                uint8_t* buf = s.slab + (size_t) sl * 2 * PAGE;
+                if (!ReadFile(s.file, buf, sp.length, nullptr, &rq.ov)) {
+                    const DWORD e = GetLastError();
+                    if (e != ERROR_IO_PENDING) {
+                        s.free_slots.push_back(sl);
+                        s.ok = false;
+                        s.err = e == ERROR_HANDLE_EOF ? "PleReader: short read inside the table"
+                                                      : ("PleReader: shard ReadFile failed (error " + std::to_string((unsigned long) e) + ")");
+                        break;
+                    }
+                }
+                ++inflight;
+                ++s.reads;
+            }
+            if (inflight == 0) break;
+            ULONG got = 0;
+            if (!GetQueuedCompletionStatusEx(s.port, entries, 32, &got, INFINITE, FALSE)) {
+                s.ok = false;
+                s.err = "PleReader: shard IOCP wait failed";
+                break;
+            }
+            for (ULONG g = 0; g < got; ++g) {
+                ShardReq* rq = (ShardReq*) entries[g].lpOverlapped;
+                const uint32_t sl = rq->slot;
+                const uint32_t status = (uint32_t) rq->ov.Internal;
+                const uint32_t xfer = (uint32_t) entries[g].dwNumberOfBytesTransferred;
+                const bool io_ok = (status == 0 || status == 0xC0000011u);
+                if (s.ok) {
+                    if (!io_ok) {
+                        s.ok = false;
+                        s.err = "PleReader: a table read failed";
+                    } else {
+                        const PageSpan& sp = s.spans[s.slot_span[sl]];
+                        const uint8_t* buf = s.slab + (size_t) sl * 2 * PAGE;
+                        s.bytes += xfer;
+                        for (uint32_t u = 0; u < sp.count; ++u) {
+                            const BatchMiss& bm = s.my_misses[sp.start + u];
+                            if (bm.in_page + rb > xfer) {
+                                s.ok = false;
+                                s.err = "PleReader: short read inside the table";
+                                break;
+                            }
+                            std::memcpy(bm.dst, buf + bm.in_page, rb);
+                        }
+                    }
+                }
+                s.free_slots.push_back(sl);
+                --inflight;
+                if ((++beat_ctr & 255u) == 0u) strata::core::progress_beat();
+            }
+        }
+    }
+
+    bool execute(const uint32_t* rows, size_t n, uint8_t* out_raw, RowCache& cache, uint64_t table_offset,
+                 uint64_t n_rows, uint32_t rb, bool zero_iq4, ReaderStats& stats, std::string& err) {
+        cur_rows = rows;
+        cur_n = n;
+        cur_out = out_raw;
+        cur_cache = &cache;
+        cur_table_offset = table_offset;
+        cur_n_rows = n_rows;
+        cur_rb = rb;
+        cur_first_page = table_offset >> 12;
+        const uint64_t end_byte = table_offset + n_rows * (uint64_t) rb;
+        const uint64_t end_page = end_byte > 0 ? ((end_byte - 1) >> 12) + 1 : cur_first_page + 1;
+        cur_total_pages = std::max<uint64_t>(1, end_page - cur_first_page);
+        cur_zero_iq4 = zero_iq4 && rb == ROW_BYTES;
+        phase1_done.store(0, std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            done_count = 0;
+            ++gen;
+        }
+        cv_start.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return done_count == k; });
+        }
+
+        for (int i = 0; i < k; ++i) {
+            if (!shards[(size_t) i].ok) {
+                err = shards[(size_t) i].err.empty() ? "PleReader: shard read failed" : shards[(size_t) i].err;
+                return false;
+            }
+        }
+        stats.requests += n;
+        for (int i = 0; i < k; ++i) {
+            const Shard& s = shards[(size_t) i];
+            stats.cache_hits += s.hits;
+            stats.dedup_rows += s.dedup;
+            stats.reads += s.reads;
+            stats.bytes += s.bytes;
+        }
+        // Populate RowCache with unique newly fetched rows (sorted by first_page/row inside each shard)
+        if (cache.sets > 0) {
+            for (int i = 0; i < k; ++i) {
+                const auto& misses = shards[(size_t) i].my_misses;
+                uint32_t prev_row = EMPTY;
+                for (const BatchMiss& bm : misses) {
+                    if (bm.row == prev_row) continue;
+                    prev_row = bm.row;
+                    cache.insert(bm.row, bm.dst);
+                }
+            }
+        }
+        strata::core::progress_beat();
+        return true;
+    }
+};
+#endif
 
 struct Use {
     uint32_t row;
@@ -108,7 +526,11 @@ struct TicketState {
 // (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it, as before.
 struct PleReader::Impl {
     DirectFile file;
+    std::string path;
     uint64_t table_offset = 0;
+#if defined(_WIN32)
+    WinShardPool shard_pool;
+#endif
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
     uint32_t max_inflight = 0;
@@ -356,6 +778,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         close();
         return false;
     }
+    impl_->path = path;
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
@@ -413,6 +836,10 @@ void PleReader::close() {
         }
     }
     m.file.close();
+#if defined(_WIN32)
+    m.shard_pool.shutdown();
+#endif
+    m.path.clear();
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     m.queue.clear();
@@ -596,6 +1023,38 @@ bool PleReader::collect(Ticket t, std::string& err) {
     if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
+    return true;
+}
+
+bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::string& err, bool fill_zero_iq4) {
+    Impl& m = *impl_;
+    if (n == 0) return true;
+#if defined(_WIN32)
+    if (n >= 1024 && m.threaded && m.file.is_open() && m.file.sector_alignment() <= PAGE) {
+        std::unique_lock<std::mutex> lk(m.mu);
+        if (m.delay_us == 0.0 && m.error.empty() && m.shard_pool.ensure_init(m.path, m.max_inflight)) {
+            // Drain any in-flight decode/prefetch work on the single worker so RowCache is quiescent.
+            m.cv_done.wait(lk, [&] { return !m.busy() && m.queue.empty(); });
+            if (!m.error.empty()) { err = m.error; return false; }
+            const double t0 = now_us();
+            m.last_issue_us = t0;
+            const bool ok = m.shard_pool.execute(rows, n, out_raw, m.cache, m.table_offset, m.n_rows, m.row_bytes,
+                                                 fill_zero_iq4, m.stats, err);
+            const double t1 = now_us();
+            m.last_read_us = t1;
+            m.stats.wait_us += t1 - t0;
+            if (!ok) m.error = err;
+            return ok;
+        }
+    }
+#endif
+    const Ticket t = issue(rows, n, out_raw);
+    if (!collect(t, err)) return false;
+    if (fill_zero_iq4 && m.row_bytes == ROW_BYTES) {
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= m.n_rows) fill_zero_iq4_row(out_raw + i * ROW_BYTES);
+        }
+    }
     return true;
 }
 

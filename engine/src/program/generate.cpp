@@ -9080,7 +9080,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
                         if (!o.draft_conf_set && strata::core::q4_opt_enabled() && !strata::qwen_defaults_026() &&
                             ((strata::sm120_series() && strata::core::dflash2_blackwell_w8(cc_major, cc_minor, card_bytes)) ||
-                             (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series())) &&
+                             (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series()) ||
+                             strata::cc_of(cc_major, cc_minor) == 89) &&
                             strata::nv8211_card(false, dp.major, dp.minor, dp.name, dp.multiProcessorCount, (double) dp.totalGlobalMem, dp.integrated != 0)) {
                             o.draft_conf = 0.35;
                         }

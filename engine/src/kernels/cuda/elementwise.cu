@@ -235,26 +235,30 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
+template <bool SKIP_HITS = false>
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
                                              const volatile uint32_t* wait_flag = nullptr, uint32_t wait_value = 0) {
     const int row = blockIdx.x;
-    __shared__ int hit;
-    if (threadIdx.x == 0) {
-        if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
+    if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
+        if (threadIdx.x == 0) {
             while (*wait_flag < wait_value) strata_spin_pause();
             __threadfence_system();
         }
-        int h = 0;
-        const int c = *count;
-        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
-        hit = h;
+        __syncthreads();
     }
-    __syncthreads();
-    float4* d = dst + (int64_t) row * row4;
+    const int c = *count;
+    int h = 0;
+    for (int i = threadIdx.x; i < c; i += blockDim.x) {
+        if (hit_rows[i] == row) h = 1;
+    }
+    const int hit = __syncthreads_or(h);
     if (hit) {
+        if constexpr (SKIP_HITS) return;
+        float4* d = dst + (int64_t) row * row4;
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
+        float4* d = dst + (int64_t) row * row4;
         const volatile float4* sr = src + (int64_t) row * row4;
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
     }
@@ -483,8 +487,18 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
         std::fprintf(stderr, "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
+    copy_rows_from_mapped_kernel<false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
                                                                                   width / 4, hit_rows, count);
+}
+void copy_rows_from_mapped_nozero(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
+                                  const int32_t* count, void* stream) {
+    if (rows <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_rows_from_mapped_nozero: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    copy_rows_from_mapped_kernel<true><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
+                                                                                 width / 4, hit_rows, count);
 }
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
@@ -493,7 +507,7 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
         std::fprintf(stderr, "copy_rows_from_mapped_after: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+    copy_rows_from_mapped_kernel<false><<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {

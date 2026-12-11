@@ -13,6 +13,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/platform/cpu_relax.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -1544,6 +1545,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    ((volatile int32_t*) h_out_)[31] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
@@ -1574,7 +1576,32 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    static const bool spin_wait = [] {
+        const char* e = std::getenv("STRATA_DF2_SPIN_WAIT");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (spin_wait && !tree_mode_ && !timing_ && !prof_) {
+        uint32_t spins = 0;
+        bool need_sync = false;
+        while (((volatile int32_t*) h_out_)[31] == 0) {
+            strata_cpu_pause();
+            if ((++spins & 1023u) == 0) {
+                const cudaError_t q = cudaStreamQuery(cs_);
+                if (q != cudaErrorNotReady) {
+                    if (q != cudaSuccess) need_sync = true;
+                    break;
+                }
+            }
+        }
+        strata_load_fence();
+        if (need_sync && cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } else if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;

@@ -167,16 +167,22 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
     float4* STRATA_PDL_RESTRICT output4 = output4_;
     const int64_t tk = blockIdx.y;
-    __shared__ int hit_mask;
-    if (threadIdx.x == 0) hit_mask = 0;
-    __syncthreads();
     const int nh = *count;
+    int m = 0;
     for (int h = threadIdx.x; h < nh; h += blockDim.x) {
         const int r = dst[h];
-        if (r / KU == (int) tk) atomicOr(&hit_mask, 1 << (r % KU));
+        if (r / KU == (int) tk) m |= 1 << (r % KU);
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    m = __reduce_or_sync(0xffffffffu, m);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m |= __shfl_xor_sync(0xffffffffu, m, o);
+#endif
+    __shared__ int warp_m[4];
+    if ((threadIdx.x & 31) == 0) warp_m[threadIdx.x >> 5] = m;
     __syncthreads();
-    const int mask = hit_mask;
+    const int mask = warp_m[0] | warp_m[1] | warp_m[2] | warp_m[3];
     parts4 += tk * KU * n4;
     hits4 += tk * KU * n4;
     weights += tk * KU;
@@ -185,14 +191,17 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
     const float w0 = weights[0];
-    float4 p0 = parts4[c4];
-    if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
+    // Hit rows (mask bit set) and CPU miss rows (mask bit clear) are strictly disjoint:
+    // reading only hits4 on hit rows skips reading zeroed/unwritten parts4 (0-ULP identical to 0.0f + hh).
+    float4 p0 = (mask & 1) ? hits4[c4] : parts4[c4];
+    if (mask & 1) { p0.x += 0.0f; p0.y += 0.0f; p0.z += 0.0f; p0.w += 0.0f; }
     float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
 #pragma unroll
     for (int expert = 1; expert < KU; ++expert) {
         const float w = weights[expert];
-        float4 p = parts4[int64_t(expert) * n4 + c4];
-        if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
+        const bool is_hit = ((mask >> expert) & 1) != 0;
+        float4 p = is_hit ? hits4[int64_t(expert) * n4 + c4] : parts4[int64_t(expert) * n4 + c4];
+        if (is_hit) { p.x += 0.0f; p.y += 0.0f; p.z += 0.0f; p.w += 0.0f; }
         sum.x = fmaf(p.x, w, sum.x);
         sum.y = fmaf(p.y, w, sum.y);
         sum.z = fmaf(p.z, w, sum.z);
