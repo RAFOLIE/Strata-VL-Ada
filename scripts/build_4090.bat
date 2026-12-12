@@ -35,8 +35,8 @@ if not exist "%CUDA_PATH%\bin\nvcc.exe" (
 set "CUDA_CMAKE=%CUDA_PATH:\=/%"
 set "PATH=%CUDA_PATH%\bin;%PATH%"
 
-echo [Strata-VL-Ada] Repo: %REPO_ROOT%
-echo [Strata-VL-Ada] CUDA: %CUDA_PATH%
+echo [strata-ada-vl] Repo: %REPO_ROOT%
+echo [strata-ada-vl] CUDA: %CUDA_PATH%
 
 if /i "%1"=="configure" goto :do_conf
 if /i "%1"=="build" goto :do_build
@@ -66,5 +66,5 @@ for %%D in (cublas64_13.dll cublasLt64_13.dll cudart64_13.dll) do (
   if exist "%CUDA_PATH%\bin\x64\%%D" copy /y "%CUDA_PATH%\bin\x64\%%D" "%BUILD_DIR%\" >nul
   if exist "%CUDA_PATH%\bin\%%D" copy /y "%CUDA_PATH%\bin\%%D" "%BUILD_DIR%\" >nul
 )
-echo [Strata-VL-Ada] Built: %BUILD_DIR%\strata.exe
+echo [strata-ada-vl] Built: %BUILD_DIR%\strata.exe
 "%BUILD_DIR%\strata.exe" --geometry

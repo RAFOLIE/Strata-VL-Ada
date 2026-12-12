@@ -1,4 +1,4 @@
-# Strata-VL-Ada: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
+# strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
 > **Pure C++/CUDA Engine Repository** (v3 / `0.1.78-rtx4090-ada-v3`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **Qwen4-35B-A3B `UD-Q8_K_XL`** with native support for **both DFlash2 and official MTP drafting**.
 
@@ -14,7 +14,7 @@
 
 ### 1. DFlash2 (`qwen4-35b-a3b-dflash2.q4_0-selq4.pack`, 2-Round Means)
 
-| Metric | Stock `0.1.77` | Strata-VL-Ada v2 | **Strata-VL-Ada v3** | v3 vs Stock | v3 vs v2 |
+| Metric | Stock `0.1.77` | strata-ada-vl v2 | **strata-ada-vl v3** | v3 vs Stock | v3 vs v2 |
 |---|---:|---:|---:|---:|---:|
 | Resident Expert Cache Auto Slots | 4,273 (90.2% hit) | 5,455 (96.9% hit) | **5,455 auto / 5,421-5,424 live (97.0% hit)** | **+1,148..1,182 (+27%)** | Same auto budget |
 | Official Thinking Mean (Peak) | 187.70 t/s (208.4) | 244.03 t/s (281.6) | **246.35 t/s** (peak **282.3**) | **+31.2%** | **+1.0%** |
@@ -27,7 +27,7 @@
 
 ### 2. Official 2026-12-07 MTP (`e45bb9529f2e`, 2-Round Means)
 
-| Metric | Stock `0.1.77` | Strata-VL-Ada v2 | **Strata-VL-Ada v3** | v3 vs Stock | v3 vs v2 |
+| Metric | Stock `0.1.77` | strata-ada-vl v2 | **strata-ada-vl v3** | v3 vs Stock | v3 vs v2 |
 |---|---:|---:|---:|---:|---:|
 | Resident Expert Cache Auto Slots | 4,170-4,204 (89.6% hit) | 5,277-5,308 (96.3% hit) | **5,277-5,308 (96.4% hit)** | **+1,104 (+26.3%)** | Same auto budget |
 | Official Thinking Mean (Peak) | 166.65 t/s (173.1) | 213.63 t/s (227.0) | **221.83 t/s** (peak **234.7**) | **+33.1%** | **+3.8% (2/2 win)** |
@@ -115,7 +115,7 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 ## Quick Start (Windows + Strata Desktop)
 
 ### Option 1: Prebuilt Release (Fastest)
-1. Download `Strata-VL-Ada-RTX4090-sm89-CUDA13.4-v3.zip` from [Releases](https://github.com/RAFOLIE/Strata-VL-Ada/releases) and extract it.
+1. Download `Strata-VL-Ada-RTX4090-sm89-CUDA13.4-v3.zip` (legacy archive name before repo rename to `strata-ada-vl`) from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
 2. Run the non-destructive installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install_4090.ps1
