@@ -24,6 +24,7 @@ constexpr int RT = 1024;   // the resolve block
 
 // The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
 struct Runs {
+    uint8_t* const* live;
     const uint8_t* src[4];
     uint8_t* dst[4];
     int len[4];
@@ -33,6 +34,7 @@ struct Runs {
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
+    r.live = host.live;
     if (fmt == kKvHybrid) {   // K8V4: int8 K codes, their scales, rotated q4_0 V
         const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
         const int v = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
@@ -199,6 +201,17 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
+// Fixed indices keep the four-run parameter in registers instead of a per-thread stack copy.
+__device__ __forceinline__ void copy_runs(const Runs& r, long long b, long long sl) {
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        if (a >= r.n) break;
+        const uint4* src = reinterpret_cast<const uint4*>((r.live ? r.live[a] : r.src[a]) + b * r.len[a]);
+        uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+        for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
 __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
@@ -210,11 +223,7 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const Runs r = cg.runs[g];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = miss_block[k], sl = miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
+        copy_runs(r, b, sl);
     }
 }
 
@@ -223,11 +232,7 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
+        copy_runs(r, b, sl);
     }
 }
 

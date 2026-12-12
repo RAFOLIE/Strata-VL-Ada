@@ -3,14 +3,13 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
+#include "conversation_host_copy.hpp"
 #include "conversation_trace.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -103,7 +102,16 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
 }
 
-bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+// Image validation and size estimates can precede growth. Fence the actual reads and
+// writes at the current allocation, even when max_cells describes a much larger session.
+bool backed(const QsaState& st, int64_t cells, std::string& error) {
+    if (!st.host_cells || cells <= st.host_cells) return true;
+    error = "conversation snapshot: K/V exceeds committed host memory";
+    return false;
+}
+
+bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error, bool access = true) {
+    if (access && !backed(st, l.cells, error)) return false;
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -278,15 +286,15 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
-// STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
-// in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead of
-// zero-filling resize() plus per-segment synchronous CUDA/WDDM copy calls.
-bool park_host_memcpy_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+// Avoid zero-fill and per-segment WDDM copies when parking a growable host pool.
+// A device alias is not necessarily a valid CPU address. Keep the CUDA path in that case.
+bool park_host_memcpy_on(const QsaState& st, bool saving = false) {
+    if (!st.kv_mode || !st.host_cpu_base || st.host_device_base != st.host_cpu_base) return false;
+    static const int mode = [] {
+        const char* flag = std::getenv("STRATA_PARK_HOST_MEMCPY");
+        return flag ? int(std::strcmp(flag, "1") == 0) : -1;
     }();
-    return on;
+    return mode < 0 ? saving && st.host_cells > 0 : mode == 1;
 }
 
 int park_copy_threads() {
@@ -298,111 +306,25 @@ int park_copy_threads() {
     return n;
 }
 
-struct HostCopySpan {
-    uint8_t* dst;
-    const uint8_t* src;
-    size_t n;
-};
-
-// Persistent worker pool for parallel host-to-host K/V copies (leaked intentionally on process exit so Windows CRT
-// teardown never deadlocks on parked threads; 0% CPU while idle).
-class HostCopyPool {
-public:
-    explicit HostCopyPool(int total_threads) : n_workers_(std::max(0, total_threads - 1)) {
-        workers_.reserve((size_t) n_workers_);
-        for (int i = 0; i < n_workers_; ++i) {
-            workers_.emplace_back([this] {
-                conversation_detail::background_thread_placement();
-                uint64_t seen = 0;
-                for (;;) {
-                    const std::vector<HostCopySpan>* tasks = nullptr;
-                    {
-                        std::unique_lock<std::mutex> lk(mu_);
-                        cv_start_.wait(lk, [&] { return gen_ != seen; });
-                        seen = gen_;
-                        tasks = cur_tasks_;
-                    }
-                    if (tasks != nullptr) drain(*tasks);
-                    if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        cv_done_.notify_one();
-                    }
-                }
-            });
-        }
-    }
-
-    void run(const std::vector<HostCopySpan>& tasks) {
-        if (tasks.empty()) return;
-        if (n_workers_ <= 0 || tasks.size() <= 1) {
-            for (const auto& t : tasks) {
-                std::memcpy(t.dst, t.src, t.n);
-                core::progress_beat();
-            }
-            return;
-        }
-        std::lock_guard<std::mutex> run_lk(run_mu_);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cur_tasks_ = &tasks;
-            next_idx_.store(0, std::memory_order_relaxed);
-            remaining_.store(n_workers_, std::memory_order_release);
-            ++gen_;
-        }
-        cv_start_.notify_all();
-        drain(tasks);
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
-        cur_tasks_ = nullptr;
-    }
-
-private:
-    void drain(const std::vector<HostCopySpan>& tasks) {
-        const size_t total = tasks.size();
-        for (;;) {
-            const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= total) return;
-            const HostCopySpan& t = tasks[idx];
-            std::memcpy(t.dst, t.src, t.n);
-            core::progress_beat();
-        }
-    }
-
-    int n_workers_ = 0;
-    std::mutex run_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_start_;
-    std::condition_variable cv_done_;
-    uint64_t gen_ = 0;
-    const std::vector<HostCopySpan>* cur_tasks_ = nullptr;
-    std::atomic<size_t> next_idx_{0};
-    std::atomic<int> remaining_{0};
-    std::vector<std::thread> workers_;
-};
+using conversation_detail::HostCopySpan;
 
 void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     if (spans.empty()) return;
-    static HostCopyPool* pool = new HostCopyPool(park_copy_threads());
-    constexpr size_t kChunk = (size_t) 4 << 20;   // 4 MiB sub-spans for even thread load balancing
-    std::vector<HostCopySpan> chunks;
-    chunks.reserve(spans.size() * 2);
-    for (const auto& s : spans) {
-        if (s.n == 0) continue;
-        size_t off = 0;
-        while (off < s.n) {
-            const size_t piece = std::min(kChunk, s.n - off);
-            chunks.push_back({s.dst + off, s.src + off, piece});
-            off += piece;
-        }
-    }
-    pool->run(chunks);
+    // Publish only a complete pool. Keep it for process lifetime to avoid joining parked workers in Windows CRT teardown.
+    static auto* const pool = conversation_detail::HostCopyPool::create(park_copy_threads(), [](auto work) {
+        return std::thread([work] {
+            conversation_detail::background_thread_placement();
+            work();
+        });
+    }).release();
+    conversation_detail::copy_host_spans(pool, spans);
 }
 } // namespace
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
     Layout l{};
-    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error, false)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
@@ -445,7 +367,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
-    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    const bool fast_host = park_host_memcpy_on(st, true);
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -546,7 +468,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
                               int64_t upto, bool index, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
-    if (!valid(st, l, upto, error)) return false;
+    if (!valid(st, l, upto, error, false)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
@@ -673,7 +595,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error) || !backed(st, image.cells, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     std::array<size_t,5> sizes{}, off{};
@@ -684,7 +606,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (park_host_memcpy_on(st)) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -730,7 +652,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (park_host_memcpy_on(st)) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -1024,7 +946,7 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
     conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error) || !backed(st, image.cells, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {

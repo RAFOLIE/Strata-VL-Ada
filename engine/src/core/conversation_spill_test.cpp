@@ -196,6 +196,81 @@ int main() {
             ConversationSpill t;
             check(t.open(proot, cap, e, nullptr, &A, &adopted) && adopted == 1 && !fs::exists(f0), "damage: a cut index file drops its entry");
         }
+        {   // A stale index can point at a different, valid, checksummed session of the same size.
+            ConversationSpill s;
+            check(s.open(proot, cap, e, nullptr, &A), "stale index: open");
+            s.clear();
+            SavedConversation good;
+            good.live.ids = {1, 2, 3, 4};
+            good.live.imgs = {{0, 42}};
+            good.live.gdn.resize(8);
+            good.checkpoints.resize(1);
+            good.checkpoints[0].ids = {1, 2};
+            good.checkpoints[0].imgs = good.live.imgs;
+            good.kv.resize(3);
+            for (auto& k : good.kv) k.cells = 8;
+#ifdef STRATA_WITH_LOOP
+            good.loop_key = 7;
+#endif
+            auto stale = [&](auto change, bool truncate = false) {
+                if (!s.put(good, A, e)) return false;
+                const auto entry = s.entry(0);
+                auto other = good;
+                change(other);
+                size_t bytes = 0;
+                if (!session_file_write(entry.file.string(), other, A, bytes, e) || bytes != entry.bytes) return false;
+                s.close();
+                if (!s.open(proot, cap, e, nullptr, &A, &adopted) || adopted != 1) return false;
+                if (truncate) fs::resize_file(entry.file, bytes - 1);
+                SavedConversation out;
+                out.live.ids = {91};
+                e.clear();
+                return !s.take_serial(entry.serial, A, {}, out, e) && !e.empty() && out.live.ids == std::vector<int32_t>{91}
+                       && s.size() == 0 && !fs::exists(entry.file);
+            };
+            check(stale([](auto& x) { x.live.ids.push_back(5); x.live.gdn.resize(4); }), "index shorter than image");
+            check(stale([](auto& x) { x.live.ids.pop_back(); x.live.gdn.resize(12); }), "index longer than image");
+            check(stale([](auto& x) { x.live.ids.back()++; }), "live token mismatch");
+            check(stale([](auto& x) { x.live.imgs[0].hash++; }), "live picture mismatch");
+            check(stale([](auto& x) { x.checkpoints[0].ids.back()++; }), "checkpoint token mismatch");
+            check(stale([](auto& x) { x.checkpoints[0].imgs[0].hash++; }), "checkpoint picture mismatch");
+            check(stale([](auto& x) { x.cvec = !x.cvec; }), "steering mismatch");
+#ifdef STRATA_WITH_LOOP
+            check(stale([](auto& x) { x.loop_key++; }), "loop mismatch");
+#endif
+            check(stale([](auto&) {}, true), "persistent session truncated after adoption");
+            SavedConversation out;
+            check(s.put(good, A, e) && s.take(0, A, {}, out, e) && s.size() == 1, "intact persistent read after failures");
+            const std::vector<int32_t> branch{1, 2, 9};
+            check(conversation_image_prefix(out, branch, good.live.imgs, true
+#ifdef STRATA_WITH_LOOP
+                                            , good.loop_key
+#endif
+                                            ) == std::make_pair(int64_t(2), false), "valid checkpoint branch");
+            struct State { int64_t host_cells = 8; } draft;
+            struct Session { int qsa_ord0 = 1, qsa_alloc = 2; State qsa_states[3]; } session;
+            session.qsa_states[0].host_cells = 1; // outside the owned carve
+            check(conversation_restore_backed(out, session, &draft, e), "all rounded pages fit");
+            session.qsa_states[2].host_cells = 7;
+            check(!conversation_restore_backed(out, session, &draft, e), "late layer exceeds physical capacity");
+            session.qsa_states[2].host_cells = 8;
+            draft.host_cells = 7;
+            check(!conversation_restore_backed(out, session, &draft, e), "draft exceeds physical capacity");
+            const auto entry = s.entry(0);
+            s.close();
+            const fs::path index = fs::path(entry.file).replace_extension(".meta");
+            {   // Replace the live count in an otherwise intact SPM1/SPM2 index.
+                std::fstream f(index, std::ios::in | std::ios::out | std::ios::binary);
+                char magic[4]{};
+                f.read(magic, sizeof magic);
+                f.seekp(4 + 2 * 8 + 1 + (magic[3] == '2' ? 8 : 0) + 8);
+                const uint64_t count = UINT64_MAX;
+                f.write(reinterpret_cast<const char*>(&count), sizeof count);
+                check(f.good(), "damage: overwrite index count");
+            }
+            check(s.open(proot, cap, e, nullptr, &A, &adopted) && adopted == 0 &&
+                  !fs::exists(index) && !fs::exists(entry.file), "damage: impossible count rejected before allocation");
+        }
         fs::remove_all(proot, ec);
     }
     fs::remove_all(root, ec);

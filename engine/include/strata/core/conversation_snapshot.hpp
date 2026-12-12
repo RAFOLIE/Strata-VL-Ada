@@ -234,6 +234,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 std::vector<ConversationCheckpoint>* moved = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
+inline bool conversation_snapshot_validate_restore(const SavedConversation& image, const SessionState& session,
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error) {
+    return conversation_snapshot_validate(image, session, g, draft, error) &&
+           conversation_restore_backed(image, session, draft, error);
+}
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,

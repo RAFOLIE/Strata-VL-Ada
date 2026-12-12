@@ -73,8 +73,8 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+        strata::kernels::kv_host_codes(host, is_v)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) strata::kernels::kv_host_scales(host, is_v)[row * groups + g] = sbits;
     }
 }
 #else
@@ -113,8 +113,8 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+        strata::kernels::kv_host_codes(host, is_v)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) strata::kernels::kv_host_scales(host, is_v)[row * groups + g] = sbits;
     }
 }
 

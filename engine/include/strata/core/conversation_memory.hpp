@@ -145,6 +145,21 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
     return available && *available >= floor && allocation <= *available - floor;
 }
 
+// Prefer geometric growth, but reclaim only if even the minimum would be refused.
+// Returned bytes need not be visible to the OS, so never credit them to the old sample.
+template<class Sample, class Peak, class Reclaim>
+bool conversation_growth_admit(int64_t& target, int64_t minimum, Sample sample, Peak peak, Reclaim reclaim) {
+    constexpr uint64_t reserve = 2560ull << 20;
+    const auto room = sample();
+    if (conversation_memory_admit(room, peak(target), reserve)) return true;
+    if (target != minimum) {
+        target = minimum;
+        if (conversation_memory_admit(room, peak(target), reserve)) return true;
+    }
+    reclaim();
+    return conversation_memory_admit(sample(), peak(minimum), reserve);
+}
+
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and
 /// says whether the park fits; `available()` is the reading admit() took last (nullopt: unknown); `evict()` drops the
 /// oldest parked conversation that may go and returns its bytes (0: none could go).  Evicts until the park fits, at most

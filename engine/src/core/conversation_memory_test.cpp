@@ -121,6 +121,23 @@ void evict_for_ram_cases() {
 }
 
 int main() {
+    {
+        constexpr uint64_t reserve = 2560ull << 20;
+        auto growth = [&](uint64_t before, uint64_t after, int expected_reclaims, int64_t expected_target) {
+            int samples = 0, reclaimed = 0;
+            int64_t target = 128;
+            const bool ok = conversation_growth_admit(target, 64, [&] {
+                ++samples;
+                return reclaimed ? after : before;
+            }, [](int64_t cells) { return (uint64_t) cells; }, [&] { ++reclaimed; });
+            return reclaimed == expected_reclaims && samples == 1 + reclaimed &&
+                   ok == (expected_target != 0) && target == (expected_target ? expected_target : 64);
+        };
+        check(growth(reserve + 128, 0, 0, 128), "growth: target fits without reclaim");
+        check(growth(reserve + 64, 0, 0, 64), "growth: minimum fits without reclaim");
+        check(growth(reserve, reserve + 64, 1, 64), "growth: reclaim then resample admits the minimum");
+        check(growth(reserve, reserve + 63, 1, 0), "growth: one byte short after reclaim still refuses");
+    }
     evict_for_ram_cases();
     for (const char* text : {"", "MemFree: 100 kB\n", "MemAvailable: -1 kB\n",
                             "MemAvailable: +1 kB\n", "MemAvailable: 1 MB\n",

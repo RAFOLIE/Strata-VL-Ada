@@ -145,11 +145,12 @@ int main() {
         CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
         unset("STRATA_SM120_PERF");
     }
-    // sm_89 (RTX 40 / Ada Lovelace): 17 switches (#6462 bit-exact + 0.2.19; L2_PF opt-in per #6431, QFUSE opt-in per #6583) + VERIFY_DEVICE_HITS for > 16 GiB (RTX 4090 24 GB)
+    // sm_89 (Ada): the native path on a 24 GiB RTX 4090 uses the adaptive PCIe tier.
     {
         unset("STRATA_SM89_PERF");
+        const size_t ada = 35 + (q4 && arch ? 1 : 0);
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == 17 + arch_q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(t.size() == ada && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
@@ -159,11 +160,22 @@ int main() {
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == 18 + arch_q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == ada + 1 && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
-        CHECK(t24.size() == 18 + arch_q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && *find(t24, "STRATA_VERIFY_DEVICE_HITS") == "1");
-        CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
+#if defined(_WIN32)
+        const bool gpu_bf16 = q4;
+#else
+        const bool gpu_bf16 = false;
+#endif
+        CHECK((find(t24, "STRATA_NATIVE_BF16_GPU") != nullptr) == gpu_bf16);
+        CHECK(!find(t12, "STRATA_NATIVE_BF16_GPU"));
+        CHECK(t24.size() == ada + 1 + gpu_bf16 && find(t24, "STRATA_ADAPT_FETCH") && *find(t24, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(!find(t24, "STRATA_VERIFY_DEVICE_HITS"));
+        const auto t48 = nv_default_env(8, 9, false, 48ull << 30);
+        CHECK(find(t48, "STRATA_VERIFY_DEVICE_HITS") && *find(t48, "STRATA_VERIFY_DEVICE_HITS") == "1");
+        CHECK(!find(t48, "STRATA_ADAPT_FETCH"));
+        CHECK(!find(t48, "STRATA_NATIVE_BF16_GPU"));
         CHECK(nv_default_env(8, 9, true).empty());
         put("STRATA_SM89_PERF", "0");
         CHECK(nv_default_env(8, 9, false).empty());

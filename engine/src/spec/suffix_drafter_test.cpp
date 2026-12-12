@@ -106,6 +106,21 @@ void unit_tests() {
         const int n = d.propose(6, out);
         check(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
     }
+    {   // Both slots fill and collide. Reusing a slot must discard its old occurrence count.
+        SuffixDrafter d(3, 32, 1);
+        const int32_t first[] = {1, 2, 3, 4, 1, 2, 3, 4};
+        int32_t out[2];
+        d.append(first, 8);
+        check(d.propose(2, out) == 2 && out[0] == 1, "match in a full table");
+        d.reset();
+        check(d.size() == 0 && d.last_match() == 0 && d.last_source() == 0, "reset clears proposal state");
+        d.set_consensus(4);
+        const int32_t next[] = {5, 6, 7, 8, 5, 6, 7, 8};
+        d.append(next, 7);
+        check(d.propose(2, out) == 0, "old positions cannot create false consensus");
+        d.append(next[7]);
+        check(d.propose(2, out) == 2 && out[0] == 5 && out[1] == 6, "reset reclaims colliding slots");
+    }
     {   // bounded memory: appending beyond the nominal capacity does not crash and still works
         SuffixDrafter d(3, 32, 1024);
         std::vector<int32_t> doc;

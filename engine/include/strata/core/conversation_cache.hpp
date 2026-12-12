@@ -12,6 +12,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -247,6 +248,27 @@ struct SavedConversation {
         return n;
     }
 };
+
+// Whole restores write every captured page, even when only a checkpoint matched.
+// Run after structural validation, before the first write. Prefix loans write less
+// and explicit session loads may grow the backing after structural validation.
+template<class Session, class State>
+bool conversation_restore_backed(const SavedConversation& image, const Session& ss,
+                                 const State* draft, std::string& error) {
+    const size_t layers = ss.qsa_alloc > 0 ? (size_t) ss.qsa_alloc : 0;
+    if (image.kv.size() != layers + (draft ? 1 : 0)) {
+        error = "conversation snapshot: invalid K/V layer count";
+        return false;
+    }
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const auto& st = j == layers ? *draft : ss.qsa_states[(size_t) ss.qsa_ord0 + j];
+        if (st.host_cells && image.kv[j].cells > st.host_cells) {
+            error = "conversation snapshot: K/V exceeds committed host memory";
+            return false;
+        }
+    }
+    return true;
+}
 
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or

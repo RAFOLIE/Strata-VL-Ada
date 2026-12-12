@@ -38,8 +38,20 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    // A captured graph can outlive an INT8 host allocation. Only that path uses this stable
+    // device table. Uncaptured DMA and snapshots use the current aliases above.
+    uint8_t** live = nullptr;
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__ inline int8_t* kv_host_codes(const KvHostPools& h, bool v) {
+    return h.live ? reinterpret_cast<int8_t*>(h.live[v ? 1 : 0]) : (v ? h.v_q : h.k_q);
+}
+__device__ inline uint16_t* kv_host_scales(const KvHostPools& h, bool v) {
+    return h.live ? reinterpret_cast<uint16_t*>(h.live[v ? 3 : 2]) : (v ? h.v_scale : h.k_scale);
+}
+#endif
 
 /// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, and
 /// K8V4 (`--kv k8v4`: K as int8 codes + scales, V as rotated q4_0 - three runs, `k_q`, `k_scale`, `v_q4`).

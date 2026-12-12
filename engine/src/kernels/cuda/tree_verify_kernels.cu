@@ -793,10 +793,10 @@ __global__ void __launch_bounds__(256) qsa_tree_compact_kv_layers_kernel(
         int8_t* vq = layers.v_q[qi];
         uint16_t* ks = layers.k_scale[qi];
         uint16_t* vs = layers.v_scale[qi];
-        int8_t* hkq = layers.host[qi].k_q;
-        int8_t* hvq = layers.host[qi].v_q;
-        uint16_t* hks = layers.host[qi].k_scale;
-        uint16_t* hvs = layers.host[qi].v_scale;
+        int8_t* hkq = kv_host_codes(layers.host[qi], false);
+        int8_t* hvq = kv_host_codes(layers.host[qi], true);
+        uint16_t* hks = kv_host_scales(layers.host[qi], false);
+        uint16_t* hvs = kv_host_scales(layers.host[qi], true);
         for (int k = 1; k < n_keep; ++k) {
             const int src_node = d_tc[2 + k];
             if (src_node != k) {

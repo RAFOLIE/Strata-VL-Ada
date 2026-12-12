@@ -828,6 +828,81 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+// Windows kv_host_alloc always uses cudaHostAlloc. Relocate one layer at a time, so the
+// transient extra pinned memory is bounded by one old allocation, not another full context.
+bool qsa_grow_host(QsaState& st, const ModelGeometry& g, int64_t cells, bool* no_memory) {
+    if (no_memory) *no_memory = false;
+    if (!st.kv_mode || cells <= st.host_cells) return true;
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    const QsaShapes s = qsa_shapes(g);
+    if (!st.kv_int8 || cells > st.max_cells || cells % s.page_size ||
+        (st.host_cpu_base && !st.host.live)) return false;
+    const uint64_t bytes = (uint64_t) (cells / s.page_size) *
+                           strata::kernels::kv_block_bytes(s, strata::kernels::kKvInt8) + 4 * 256;
+    auto release = [](uint8_t* p) {
+        if (!p) return;
+        auto& budget = pin_detail::st();
+        std::lock_guard<std::mutex> lock(budget.mu);
+        pin_detail::free_locked(budget, p);
+    };
+    uint8_t* h = nullptr;
+    const auto status = host_alloc_guarded((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (status != cudaSuccess) {
+        if (no_memory) *no_memory = status == cudaErrorMemoryAllocation;
+        return false;
+    }
+    uint8_t* d = nullptr;
+    if (cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+        release(h);
+        return false;
+    }
+    const uint64_t code = (uint64_t) s.n_head_kv * s.head_dim;
+    const uint64_t scale = code / strata::kernels::KV_Q8_GROUP * sizeof(uint16_t);
+    Cursor old{st.host_cpu_base}, next{h};
+    uint8_t* ptr[4];
+    int run = 0;
+    for (const uint64_t stride : {code, code, scale, scale}) {
+        ptr[run++] = d + next.used;
+        auto* dst = next.take_bytes(cells * stride);
+        if (st.host_cells) {
+            const uint64_t len = st.host_cells * stride;
+            std::memcpy(dst, old.take_bytes(len), len);
+        }
+    }
+    auto** table = st.host.live;
+    if (!table && cudaMalloc((void**) &table, sizeof(ptr)) != cudaSuccess) {
+        release(h);
+        return false;
+    }
+    // Publish only after every run has landed. On a failed upload the caller must stop
+    // before replaying any graph, since the table may already point at the new allocation.
+    if (cudaMemcpy(table, ptr, sizeof(ptr), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        // A first allocation has no captured users. MTP can retry it fully resident.
+        // During relocation the table may already be visible, so the session must abort.
+        if (!st.host.live) {
+            cudaFree(table);
+            release(h);
+        }
+        return false;
+    }
+    st.host.k_q = (int8_t*) ptr[0];
+    st.host.v_q = (int8_t*) ptr[1];
+    st.host.k_scale = (uint16_t*) ptr[2];
+    st.host.v_scale = (uint16_t*) ptr[3];
+    st.host.live = table;
+    release(st.host_cpu_base);
+    g_kv_host_bytes += bytes - st.host_allocation_bytes;
+    st.host_cpu_base = h;
+    st.host_device_base = d;
+    st.host_allocation_bytes = (size_t) bytes;
+    st.host_cells = cells;
+    return true;
+#else
+    return false;
+#endif
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -848,7 +923,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, int64_t host_start) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -965,7 +1040,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
-    if (p.mode != 0) {
+    st.host_cells = 0;
+    if (p.mode != 0 && host_start > 0 && host_start < max_cells && st.kv_int8) {
+        if (!qsa_grow_host(st, g, host_start)) return 0;
+    } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;

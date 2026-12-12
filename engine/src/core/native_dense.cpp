@@ -9,6 +9,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#if defined(_WIN32) && defined(STRATA_Q4_OPT)
+#include "strata/platform/direct_file.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -208,6 +211,43 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
            ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
+#if defined(_WIN32) && defined(STRATA_Q4_OPT)
+// One outstanding read. The CUDA upload and quantizer finish before the next matrix reuses the buffers.
+class Bf16Reader {
+    using File = strata::platform::DirectFile;
+    static constexpr uint64_t limit = 32ull << 20;
+    static constexpr uint64_t align = File::alignment();
+    static_assert(limit % align == 0);
+    std::unique_ptr<void, decltype(&File::free_aligned)> buf_{nullptr, File::free_aligned};
+    File file_;
+    bool tried_ = false;
+    bool failed_ = false;
+
+public:
+    const uint16_t* read(const std::string& path, uint64_t file_size, uint64_t offset, uint64_t bytes) {
+        if (failed_ || !bytes || bytes > limit || offset > file_size || bytes > file_size - offset) return nullptr;
+        std::string why;
+        if (!tried_) {
+            tried_ = true;
+            // GgufFile opens ANSI paths, DirectFile tries UTF-8 first. Only use their unambiguous intersection.
+            if (std::any_of(path.begin(), path.end(), [](unsigned char c) { return c >= 128; }) ||
+                !file_.open(path, why) || file_.size() != file_size || file_.sector_alignment() != align) return nullptr;
+            buf_.reset(File::alloc_aligned(limit + align));
+        }
+        if (!buf_) return nullptr;
+        const uint64_t head = offset % align;
+        const uint32_t span = (uint32_t) ((head + bytes + align - 1) / align * align);
+        strata::platform::Completion c;
+        if (!file_.submit(offset - head, buf_.get(), span, offset, why) ||
+            file_.wait(&c, 1, -1) != 1 || !c.ok || c.tag != offset || c.bytes < head + bytes) {
+            failed_ = true;   // Do not reuse the buffer or completion port on this shard after an I/O failure.
+            return nullptr;
+        }
+        return reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(buf_.get()) + head);
+    }
+};
+#endif
+
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -390,6 +430,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         const bool arena_on = dense_arena_enabled(std::getenv("STRATA_NATIVE_DENSE_ARENA"));
         DenseArena arena;
         DevicePtr arena_own;
+#if defined(_WIN32) && defined(STRATA_Q4_OPT)
+        const char* gpu_q8 = std::getenv("STRATA_NATIVE_BF16_GPU");
+#endif
+        size_t gpu_q8_count = 0;
         if (arena_on) {
             std::set<std::string> p_seen, p_hc_seen;
             for (const auto& path : shards) {
@@ -505,6 +549,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
+#if defined(_WIN32) && defined(STRATA_Q4_OPT)
+            Bf16Reader reader;
+#endif
             std::vector<uint64_t> offsets;
             for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
             std::sort(offsets.begin(), offsets.end());
@@ -558,20 +605,39 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
+                    const uint64_t q8_bytes = n / 32 * 34;
                     void* data_ptr = nullptr;
                     DevicePtr data;
-                    auto status = alloc_weight(q8.size(), data_ptr, data);
-                    if (status == cudaSuccess) status = cudaMemcpy(data_ptr, q8.data(), q8.size(), cudaMemcpyHostToDevice);
+                    auto status = alloc_weight(q8_bytes, data_ptr, data);
+                    const uint16_t* bf16 = nullptr;
+#if defined(_WIN32) && defined(STRATA_Q4_OPT)
+                    if (status == cudaSuccess && gpu_q8 && gpu_q8[0] == '1' && gpu_q8[1] == '\0' && arena.base &&
+                        n <= (arena.cap - arena.used) / sizeof(uint16_t))
+                        bf16 = reader.read(path, gguf.file_size(), gguf.data_start() + tensor.offset, n * sizeof(uint16_t));
+#endif
+                    if (bf16) {
+                        // The output has already been carved. Finish reading the unused tail before the next carve.
+                        auto* tmp = reinterpret_cast<uint16_t*>(arena.base + arena.used);
+                        status = cudaMemcpy(tmp, bf16, n * sizeof(uint16_t), cudaMemcpyHostToDevice);
+                        if (status == cudaSuccess) {
+                            strata::kernels::fused_gr_quantize_q8_0(tmp, static_cast<uint8_t*>(data_ptr), n / 32, nullptr);
+                            status = cudaGetLastError();
+                            if (status == cudaSuccess) status = cudaStreamSynchronize(nullptr);
+                            if (status == cudaSuccess) ++gpu_q8_count;
+                        }
+                    } else if (status == cudaSuccess) {
+                        const auto q8 = q8_0_of_bf16(reinterpret_cast<const uint16_t*>(gguf.tensor_data(tensor)), n);
+                        status = cudaMemcpy(data_ptr, q8.data(), q8.size(), cudaMemcpyHostToDevice);
+                    }
                     if (status != cudaSuccess) {
                         err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                     }
                     max_in = (std::max)(max_in, (int) ref.ne0);
-                    total += q8.size();
-                    allocated += arena_on ? dense_arena_align_up(q8.size()) : alloc_bytes(q8.size());
+                    total += q8_bytes;
+                    allocated += arena_on ? dense_arena_align_up(q8_bytes) : alloc_bytes(q8_bytes);
                     std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
                                  tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), data_ptr, std::move(data), nullptr, DevicePtr()});
+                    pending.push_back(Pending{&ref, 8, q8_bytes, data_ptr, std::move(data), nullptr, DevicePtr()});
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -798,6 +864,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             std::fprintf(stderr, "native dense: STRATA_Q8_INPLACE=1 packed %zu Q8_0 matrices in-place (%.1f MiB, +0.0 MiB VRAM)\n",
                          inplace_count, inplace_bytes / 1048576.0);
         scratch_ = scratch.release();
+        if (gpu_q8_count)
+            std::fprintf(stderr, "native dense: converted %zu BF16 matrices to Q8_0 in the GPU arena (direct reads)\n", gpu_q8_count);
         bytes_ = total + hc_q8_bytes;
         tensor_count_ = pending.size() + hc_q8_count;
         layer_bytes_ = std::move(per_layer);

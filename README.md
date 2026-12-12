@@ -1,10 +1,49 @@
 # strata-ada-vl: RTX 4090 (`sm_89`) Custom Engine for Qwen4-35B-A3B
 
-> **Pure C++/CUDA Engine Repository** (v3 / `0.1.78-rtx4090-ada-v3`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **Qwen4-35B-A3B `UD-Q8_K_XL`** with native support for **both DFlash2 and official MTP drafting**.
+> **Pure C++/CUDA Engine Repository** (v4 / `0.1.78-rtx4090-ada-v4`, dev stack `eca7934`, built on [Niko1221/Strata](https://github.com/Niko1221/Strata)). Frontend (`app/`), CLI wrappers, and unrelated tooling are stripped. Engineered for **NVIDIA RTX 4090 (Ada Lovelace, `sm_89`, 24 GiB GDDR6X, 128 SMs, 72 MiB L2)** + **AMD Ryzen 9 5950X (16C/32T Zen 3, 64 GiB DDR4)** running **Qwen4-35B-A3B `UD-Q8_K_XL`** with native support for **both DFlash2 and official MTP drafting**.
 
 ---
 
-## Verified 2-Round Counter-Balanced A/B Benchmarks (v3 vs v2 vs Stock `0.1.77`)
+## What's New in v4 (`v0.1.78-rtx4090-ada-v4`, Lossless Q8_0 Verified)
+
+`v4` consolidates our validated `v4`–`v6.1` engineering stack (`12` commits over `v3`, `0` target-model quantization or pruning, **`0` differing values across `63,569,920` full-vocab FP32 logits vs `v3`**):
+
+### Verified v4 vs v3 Gains (Windows 11 WDDM, RTX 4090 24 GiB + 64 GiB RAM, Zero Manual Env Vars)
+
+| Metric | strata-ada-vl v3 | **strata-ada-vl v4 (`eca7934`)** | Improvement |
+|---|---:|---:|---:|
+| **10.6K Cross-Conversation Switch TTFT (DFlash2)** | 1,668 ms | **174–182 ms** | **~9.1x–9.6x faster** |
+| **10.6K Cross-Conversation Switch TTFT (MTP)** | 1,706 ms | **171–175 ms** | **~9.8x–10.0x faster** |
+| **70K Cached Conversation Switch TTFT (DFlash2 / MTP)** | 8,046 / 8,229 ms | **192 / 198 ms** (`69,882` reused) | **~41.5x–41.9x faster** |
+| **Lowest Free System RAM (1M Context Session)** | 7.1–8.1 GiB | **17.5–17.8 GiB** | **+~10 GiB RAM freed** |
+| **Automatic `ConversationCache` Budget (64 GiB RAM)** | Disabled / starved | **Auto 3.5–4.3 GiB (4 slots)** | **Unlocked out of the box** |
+| **Cold Startup Time (DFlash2 / MTP)** | 22.30 / 23.81 s | **20.29 / 21.84 s** | **-2.0s faster** |
+| **70K Host Snapshot Parking** | 609 ms | **112 ms** | **5.4x faster** |
+| **Suffix Drafter Reset Overhead** | 11.9 ms | **0.0003 ms** (generation-stamped) | **Eliminated** |
+| **`sm_89` Kernels (`copy_kernel` / `copy_groups_kernel` Stack)** | 88 B (536 non-zero funcs) | **0 B (534 non-zero funcs, 0 LOCAL)** | **-88 B stack spill** |
+| **Full-Vocab Logits Parity vs v3 (`256 x 248,320` FP32)** | Baseline | **0 / 63,569,920 diffs (KL = 0, DF2 & MTP)** | **100% Lossless Q8_0** |
+| **256-tok Deterministic CLI (`@5300` slots, DF2 & MTP)** | `e6ace0b4b70a` | **`e6ace0b4b70a` (256/256 exact)** | **Bitwise match** |
+| **Binary Size (`sm_89-real`)** | 46.40 MiB | **46.42 MiB (`48,673,280 B`)** | **5x smaller than stock 232.4 MiB** |
+
+### Key Changes Included in v4
+1. **On-Demand Growable Streamed INT8 Host KV (`kv_stream.cu`, `kv_q8.cu`, `session.cpp`, `generate.cpp`):**
+   - Replaces eager upfront host KV allocation for 1M-context Windows sessions with on-demand paged growth and verified host-alias parking, freeing **~10 GiB RAM** and automatically unlocking multi-gigabyte `ConversationCache` for **9x–42x faster** cross-conversation switching (`144/144` exact labels in v6 switch tests + `24/24` smoke in v6.1).
+   - Also eliminates `88 B -> 0 B` CUDA stack frames in `copy_kernel` and `copy_groups_kernel`.
+2. **Faster Cold Startup via On-GPU BF16->Q8_0 Arena Conversion (`native_dense.cpp`, `nv_defaults.cpp`):**
+   - Streams `250` BF16 dense projections through aligned direct reads into existing CUDA Q8_0 conversion (`0`-byte Q8 parity), cutting cold startup by **~2.0s** on both DFlash2 and MTP.
+3. **Generation-Stamped Suffix Table Reset (`suffix_drafter.hpp`, `suffix_drafter.cpp`):**
+   - Replaces full table zeroing on reset (`11.9 ms`) with O(1) generation invalidation (`0.0003 ms`).
+4. **Hardened Stability, Corruption Recovery & Crash Safety (`v5` + `v6.1`):**
+   - **Win32 `DirectFile::close()` `CancelIoEx` Drain (`direct_file.cpp`):** Safely drains cancelled async reads before handle teardown.
+   - **Low-Memory Reclaim Before Growth Refusal (`conversation_memory.hpp`, `generate.cpp`):** Reclaims completed spill images and fences/drains idle pools via zero-allocation `swap` before re-sampling actual OS free RAM, keeping the `2,560 MiB` safety reserve intact.
+   - **Pre-Flight Persistent Cache Verification & Graceful Fallback (`conversation_spill.hpp`, `conversation_cache.hpp`, `conversation_snapshot.hpp`, `conversation_state.cpp`, `generate.cpp`):** Validates index bounds, checksums, prefix match, and per-layer physical `host_cells` before writing live session state; corrupted/truncated/mismatched `.session` pairs are discarded with a warning and fall back smoothly to re-prefill without crashing or exiting (live-verified on RTX 4090 with truncated 32B and mismatched index/image injections). Startup index OOM safely disables the SSD tier without deleting user files.
+   - **Exception-Safe Host Snapshot Worker Pool (`conversation_host_copy.hpp`, `conversation_snapshot.cpp`):** Constructs ownership before launching workers; on partial thread-launch failure (`std::system_error`), RAII joins started threads and transparently falls back to synchronous copy with zero `std::terminate` (fault-injected across workers `k=1..7`).
+
+---
+
+## Verified Decode & Prefill Benchmarks (2-Round Counter-Balanced A/B vs Stock `0.1.77`)
+
+> Single-turn decode and cold prefill performance in `v4` stays on par with `v3` (`59/59` `sm_89` cubins verified, `0` logits divergence across `63.5M` values); `v4` adds the `-2.0s` startup, `9x–42x` cached conversation switch TTFT, `+~10 GiB` RAM savings, and stability hardening above.
 
 **Test rig:** RTX 4090 (24 GiB, PCIe Gen4 x16, Windows 11 WDDM, CUDA 13.4) + AMD Ryzen 9 5950X (64 GiB DDR4) + Gen4 NVMe (`--ple-io direct`, 0 extra RAM).
 **Model & setup:** `Qwen4-35B-A3B UD-Q8_K_XL` (`31.88 GiB` Q8_0 routed experts, `--max-context 1048576`, `--kv-resident 32768`, `--kv int8`, `--prefill 8192`, **zero manual env vars**).
@@ -44,12 +83,12 @@
 | **DFlash2** | prefill **4,720.0 t/s**, decode **118.6 t/s** (`ADA-4090-BLUE-FALCON-7391`) | prefill **4,669.5 t/s**, decode **161.0 t/s** (`ZEN3-5950X-GOLD-LOTUS-8842`) | **2/2 PASS** |
 | **MTP** | prefill **4,627.7 t/s**, decode **141.6 t/s** (`ADA-4090-BLUE-FALCON-7391`) | prefill **4,567.6 t/s**, decode **159.6 t/s** (`ZEN3-5950X-GOLD-LOTUS-8842`) | **2/2 PASS** |
 
-- **Binary Size:** `46.40 MiB` (`48,653,824 B`, single-arch `sm_89-real`) vs `232.4 MiB` stock multi-arch (5x smaller).
-- **Live Desktop Config Smoke (`drafting: "dflash2"`, zero manual env vars):** Ready in `26.64s`, `5,412` slots (`16.85 GiB` expert cache), **`201.0 t/s`** Official Non-Thinking, **`285.1 t/s`** Official Thinking.
+- **Binary Size (v4):** `46.42 MiB` (`48,673,280 B`, single-arch `sm_89-real`) vs `232.4 MiB` stock multi-arch (5x smaller).
+- **Live Desktop Config Smoke (`drafting: "dflash2"`, zero manual env vars):** v4 (`eca7934`) deployed and verified (`17.29s` cold load + 64-tok CLI smoke, `4.71 tok/round` accepted); v3 baseline steady-state `201.0 t/s` Official Non-Thinking, **`285.1 t/s`** Official Thinking.
 
 ---
 
-## What's New in v3 (All 0-ULP Bit-Exact, Zero Extra VRAM / RAM)
+## Earlier Highlights (v3: All 0-ULP Bit-Exact, Zero Extra VRAM / RAM)
 
 1. **Windows 12-Shard Lock-Free NVMe PLE Prefill Reader (`ple_reader.hpp`, `ple_reader.cpp`):**
    - Standalone NVMe lever (`bench_nvme_ple.cpp`) proved our Gen4 SSD physical ceiling is `725-730K IOPS` (`89.8 ms` / 65K reads), while stock single-mutex `DirectFile` + single IOCP worker stalled at `~260K IOPS` (`260-540 ms`, 25-27% of prefill).
@@ -115,7 +154,7 @@ All RTX 4090 optimizations activate automatically on `sm_89` 24 GiB GPUs with **
 ## Quick Start (Windows + Strata Desktop)
 
 ### Option 1: Prebuilt Release (Fastest)
-1. Download `Strata-VL-Ada-RTX4090-sm89-CUDA13.4-v3.zip` (legacy archive name before repo rename to `strata-ada-vl`) from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
+1. Download `strata-ada-vl-RTX4090-sm89-CUDA13.4-v4.zip` from [Releases](https://github.com/RAFOLIE/strata-ada-vl/releases) and extract it.
 2. Run the non-destructive installer in PowerShell:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install_4090.ps1
@@ -140,7 +179,7 @@ powershell -ExecutionPolicy Bypass -File scripts\rollback_4090.ps1
 - `engine/` - Standalone C++/CUDA engine source (`q4_lite` geometry)
 - `data/draft_vocab.bin` - 106,299-token EN + Chinese + CJK + Code MTP draft vocabulary
 - `scripts/` - `build_4090.bat`, `install_4090.ps1`, `rollback_4090.ps1`, `bench_dual_4090.py`, `bench_det_ab.py`, `bench_needle_32k.py`, `bench_official_sampling.py`
-- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)), v1 ledger ([decision.tsv](docs/decision.tsv)), v2 decision trail ([decisions_v2.tsv](docs/decisions_v2.tsv)), and v3 decision trail ([decisions_v3.tsv](docs/decisions_v3.tsv))
+- `docs/` - Roofline analysis ([THEORY.md](docs/THEORY.md)) and decision trails: [v1](docs/decision.tsv), [v2](docs/decisions_v2.tsv), [v3](docs/decisions_v3.tsv), [v4](docs/decisions_v4.tsv), [v5](docs/decisions_v5.tsv), [v6](docs/decisions_v6.tsv), [v6.1](docs/decisions_v6_1.tsv)
 
 ## License
 Based on [Niko1221/Strata](https://github.com/Niko1221/Strata). See [LICENSE](LICENSE) and [notices/](notices/) for license and third-party attribution details.

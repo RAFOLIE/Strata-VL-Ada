@@ -173,6 +173,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_QFUSE_HC", "1"},
         };
 #ifdef STRATA_Q4_OPT
+#if defined(_WIN32)
+        if (q4_opt_enabled() && main_vram_bytes >= (23ull << 30) && main_vram_bytes < (25ull << 30))
+            t.push_back({"STRATA_NATIVE_BF16_GPU", "1"});
+#endif
         if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
         }

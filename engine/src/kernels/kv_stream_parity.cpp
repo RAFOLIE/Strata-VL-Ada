@@ -114,7 +114,7 @@ std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
     return ids;
 }
 
-bool run(int fmt) {
+bool run(int fmt, bool redirected = false) {
     const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
@@ -127,6 +127,17 @@ bool run(int fmt) {
     ref.alloc(n_blocks, s, fmt, false);
     slots.alloc(n_slots, s, fmt, false);
     host.alloc(n_blocks, s, fmt, true);
+    // Model graph arguments captured before a relocation. Both append and resolve must follow
+    // the indirect table. The final uncaptured ring restore reads the new host copy directly.
+    Pools captured = host;
+    if (redirected) {
+        captured.alloc(n_blocks, s, fmt, true);
+        uint8_t* ptr[] = {(uint8_t*) host.p.k_q, (uint8_t*) host.p.v_q,
+                          (uint8_t*) host.p.k_scale, (uint8_t*) host.p.v_scale};
+        captured.p.live = dalloc<uint8_t*>(4);
+        ck(cudaMemcpy(captured.p.live, ptr, sizeof(ptr), cudaMemcpyHostToDevice), "relocated host KV");
+        name = "int8 relocated";
+    }
     int32_t* ident = dalloc<int32_t>(n_blocks);
     {
         std::vector<int32_t> t(n_blocks);
@@ -163,7 +174,7 @@ bool run(int fmt) {
         ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "v");
         ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
-        append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
+        append(slots, m.page_table, step, kc, vc, s, fmt, &captured.p);
         if (pos % 131 != 130 && pos != N - 1) continue;
         // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
         const int n_q = 1 + (int) (rng() % NQ);
@@ -182,7 +193,7 @@ bool run(int fmt) {
         ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
         ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        k::kv_stream_resolve(m, slots.attn(m.page_table), captured.p, fmt, ids, steps, n_q, cap, s, nullptr);
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
@@ -241,6 +252,9 @@ int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     if (!a || !b || !c || !d) ++g_fail;
+#if defined(_WIN32) && defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    if (!run(k::kKvInt8, true)) ++g_fail;
+#endif
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

@@ -584,6 +584,24 @@ void full_session(int fmt, int mode, int experts) {
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+    for (int mode : {1,2}) {
+        Fixture f(kKvInt8,mode,true);
+        f.fill(17);
+        cuda_check(cudaDeviceSynchronize());
+        std::string err;
+        ConversationKv a,b;
+        const bool index = mode == 1;
+        uint64_t hash = 0;
+        f.state.host_cells = 68;
+        check(conversation_kv_save(a,f.state,f.g,65,index,err),"save final committed page");
+        f.state.host_cells = 64;
+        check(conversation_kv_validate(a,f.state,f.g,65,index,err),"validate before growth");
+        check(!conversation_kv_save(b,f.state,f.g,65,index,err),"no capture past committed pages");
+        check(!conversation_kv_restore(a,f.state,f.g,65,index,err),"no restore past committed pages");
+        check(!conversation_kv_verify(a,f.state,f.g,65,index,hash,err),"no verify past committed pages");
+        check(conversation_kv_restore_prefix(a,f.state,f.g,65,64,index,err),"restore committed prefix");
+        cuda_check(cudaDeviceSynchronize());
+    }
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);

@@ -68,7 +68,9 @@ int main() {
     CHECK(!adapt_fetch_default_card(8, 6, 16 * GiB));                    // RTX A4000 16 GB (> 13 GiB)
     CHECK(adapt_fetch_default_card(8, 9, 8 * GiB));                      // RTX 4060 8 GB (Track 6A)
     CHECK(adapt_fetch_default_card(8, 9, 12 * GiB));                     // RTX 4070 / 4070 Ti 12 GB (Track 6A)
-    CHECK(!adapt_fetch_default_card(8, 9, 16 * GiB));                    // RTX 4080 16 GB (> 13 GiB)
+    CHECK(adapt_fetch_default_card(8, 9, 16 * GiB));
+    CHECK(adapt_fetch_default_card(8, 9, 26 * GiB));
+    CHECK(!adapt_fetch_default_card(8, 9, 26 * GiB + 1));
     CHECK(!adapt_fetch_default_card(9, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(10, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(6, 0, 16 * GiB));                    // P100 16 GB
@@ -109,11 +111,11 @@ int main() {
               has(nv_default_env(12, 1, false, 121 * GiB), "STRATA_VERIFY_DEVICE_HITS", "1") &&
               lacks(nv_default_env(12, 1, false, 121 * GiB), "STRATA_ADAPT_FETCH"));
     }
-    // sm_86 & sm_89 <= 13 GiB get ADAPT_FETCH=2; > 13 GiB and older architectures do not
+    // The 16 GiB cases distinguish Ampere from Ada.
     CHECK(has(nv_default_env(8, 6, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
     CHECK(has(nv_default_env(8, 9, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
     CHECK(lacks(nv_default_env(8, 6, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
-    CHECK(lacks(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+    CHECK(has(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH", "2"));
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(6, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(nv_default_env(10, 0, false, 16 * GiB).empty());

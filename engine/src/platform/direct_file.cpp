@@ -225,6 +225,13 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
     impl_->stop_pool();
+    if (impl_->port && impl_->free_reqs.size() != impl_->all_reqs.size()) {
+        // CancelIoEx only requests cancellation. After joining the issuers each
+        // non-free Req still owns one port packet and may still use its buffer.
+        CancelIoEx(impl_->file, nullptr);
+        Completion ignored;
+        while (impl_->free_reqs.size() != impl_->all_reqs.size()) wait(&ignored, 1, -1);
+    }
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
